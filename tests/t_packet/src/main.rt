@@ -1,0 +1,314 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use machine::{Doing, Log, Now};
+use mldsa::Private;
+use packet::{is_name_of, line, name_of, read, write};
+use shake::shake256;
+use texts::read_log;
+
+fn main() {
+    a_name_is_made_of_the_key();
+    the_first_line();
+    a_packet_comes_back();
+    nobody_elses_packet_counts();
+    other_packets_are_refused();
+    a_newer_form_counts();
+}
+
+fn the_log() -> Log {
+    let mut log = Log::new();
+    let now = Now {
+        program: "builder 12".to_string(),
+        processors: 8,
+        memory: 15990,
+        still: String::new(),
+        daemons: vec![Doing::Free { ended: String::new() }],
+    };
+    let _ = log.take_in(1798028160, &now);
+    log
+}
+
+fn second_line(text: &str) -> &str {
+    let (_, rest) = text.split_once('\n').unwrap_or(("", ""));
+    rest.strip_suffix('\n').unwrap_or(rest)
+}
+
+fn a_name_is_made_of_the_key() {
+    let key = Private::new(&[7; 32]);
+    let public = key.public().bytes();
+    let other = Private::new(&[8; 32]);
+    let other_public = other.public().bytes();
+    let cases = [
+        ("Attic", "attic-7f7bb53ba29f3ca9"),
+        ("My-Host.local", "my-host-local-7f7bb53ba29f3ca9"),
+        ("a b c d e f g h i", "a-b-c-d-e-f-g-h-7f7bb53ba29f3ca9"),
+        ("ÄB", "b-7f7bb53ba29f3ca9"),
+        ("0123456789abcde-", "0123456789abcde-7f7bb53ba29f3ca9"),
+        ("abcdefghijklmnop", "abcdefghijklmno-7f7bb53ba29f3ca9"),
+        ("Äaaaaaaaaaaaaaa", "aaaaaaaaaaaaaa-7f7bb53ba29f3ca9"),
+        ("--attic--", "attic-7f7bb53ba29f3ca9"),
+        ("---", "machine-7f7bb53ba29f3ca9"),
+        ("-", "machine-7f7bb53ba29f3ca9"),
+        ("", "machine-7f7bb53ba29f3ca9"),
+    ];
+    for (word, expected) in cases {
+        assert!(name_of(word, public) == expected);
+        assert!(is_name_of(expected, public));
+        assert!(!is_name_of(expected, other_public));
+    }
+    assert!(name_of("x", b"") == "x-46b9dd2b0ba88d13");
+    assert!(name_of("-attic", public) == "attic-7f7bb53ba29f3ca9");
+    assert!(name_of("attic-", public) == "attic-7f7bb53ba29f3ca9");
+    assert!(is_name_of("anything-attic-7f7bb53ba29f3ca9", public));
+    assert!(is_name_of("a b/!-7f7bb53ba29f3ca9", public));
+    assert!(is_name_of("-7f7bb53ba29f3ca9", public));
+    assert!(!is_name_of("", public));
+    assert!(!is_name_of("attic", public));
+    assert!(!is_name_of("7f7bb53ba29f3ca9", public));
+    assert!(!is_name_of("attic7f7bb53ba29f3ca9", public));
+    assert!(!is_name_of("attic-7F7BB53BA29F3CA9", public));
+    assert!(!is_name_of("attic-7f7bb53ba29f3ca9 ", public));
+}
+
+fn the_first_line() {
+    let expected = "{\"form\":1,\"name\":\"attic-x\",\"at\":1798028160,\"sure\":1798027860,\"left\":true,\"key\":\"YWJj\",\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":true,\"daemons\":[]},\"log\":[]}";
+    assert!(line("attic-x", 1798028160, 1798027860, b"abc", &Log::new()) == expected);
+    let log = the_log();
+    let expected = "{\"form\":1,\"name\":\"a\\\"b\",\"at\":5,\"sure\":0,\"left\":false,\"key\":\"\",\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":true,\"daemons\":[]},\"log\":[{\"time\":1798028160,\"enter\":{\"program\":\"builder 12\",\"processors\":8,\"memory\":15990,\"still\":\"\",\"daemons\":[{\"ended\":\"\"}]}}]}";
+    assert!(line("a\"b", 5, 0, b"", &log) == expected);
+}
+
+fn a_packet_comes_back() {
+    let key = Private::new(&[7; 32]);
+    let public = key.public().bytes();
+    let name = "attic-7f7bb53ba29f3ca9";
+    let log = the_log();
+    let first = line(name, 1798028160, 1798027860, public, &log);
+    let packet_text = write(&first, &key, &[9; 32]);
+    assert!(packet_text.len() == 9940);
+    let digest = shake256(&[packet_text.as_bytes()]).take(8);
+    assert!(digest == vec![0x2a, 0xfc, 0xae, 0x8d, 0xf9, 0xe1, 0xcd, 0x63]);
+    match read(name, &packet_text) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == first);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+}
+
+fn nobody_elses_packet_counts() {
+    let key = Private::new(&[7; 32]);
+    let other = Private::new(&[8; 32]);
+    let public = key.public().bytes();
+    let other_public = other.public().bytes();
+    let name = "attic-7f7bb53ba29f3ca9";
+    let other_name = name_of("Attic", other_public);
+    let log = the_log();
+    let first = line(name, 1798028160, 1798027860, public, &log);
+    let random = [9; 32];
+    let packet_text = write(&first, &key, &random);
+    let other_first = line(&other_name, 1798028160, 1798027860, other_public, &log);
+    let other_text = write(&other_first, &other, &random);
+    let with_other_signature = format!("{first}\n{}\n", second_line(&other_text));
+    let signed_by_other = write(&first, &other, &random);
+    let changed_first = first.replace("15990", "15991");
+    let changed_text = format!("{changed_first}\n{}\n", second_line(&packet_text));
+    let wrong_name = "this name isn't that of the key";
+    let wrong_signature = "the signature doesn't hold";
+    let other_place = name_of("Other", public);
+    let wrong_key_named = line(&other_name, 1798028160, 1798027860, public, &log);
+    let wrong_key_text = write(&wrong_key_named, &key, &random);
+    assert!(read(&other_place, &packet_text).err() == Some(wrong_name.to_string()));
+    assert!(read(&other_name, &wrong_key_text).err() == Some(wrong_name.to_string()));
+    assert!(read(&other_name, &packet_text).err() == Some(wrong_name.to_string()));
+    assert!(read("attic", &packet_text).err() == Some(wrong_name.to_string()));
+    assert!(read(name, &with_other_signature).err() == Some(wrong_signature.to_string()));
+    assert!(read(name, &signed_by_other).err() == Some(wrong_signature.to_string()));
+    assert!(read(name, &changed_text).err() == Some(wrong_signature.to_string()));
+}
+
+fn other_packets_are_refused() {
+    let key = Private::new(&[7; 32]);
+    let public = key.public().bytes();
+    let name = "attic-7f7bb53ba29f3ca9";
+    let log = the_log();
+    let first = line(name, 1798028160, 1798027860, public, &log);
+    let random = [9; 32];
+    let packet_text = write(&first, &key, &random);
+    let second = second_line(&packet_text);
+    let not_two = "this isn't two lines";
+    let wrong_name = "this name isn't that of the key";
+    let wrong_signature = "the signature doesn't hold";
+    let without_end = packet_text.strip_suffix('\n').unwrap_or("");
+    let cases = vec![
+        String::new(),
+        "x".to_string(),
+        "\n".to_string(),
+        format!("{packet_text}\n"),
+        format!("{packet_text}x"),
+        without_end.to_string(),
+    ];
+    for text in cases {
+        assert!(read(name, &text).err() == Some(not_two.to_string()));
+    }
+    assert!(read(name, "{\nx\n").err() == Some("byte 1: a name is missing".to_string()));
+    assert!(read(name, "[]\nx\n").err() == Some(wrong_name.to_string()));
+    assert!(read(name, "{}\nx\n").err() == Some(wrong_name.to_string()));
+    let bad_key_first = first.replace("\"key\":\"", "\"key\":\"!");
+    assert!(read(name, &format!("{bad_key_first}\n{second}\n")).err() == Some(wrong_name.to_string()));
+    assert!(read(name, &format!("{first}\n!{second}\n")).err() == Some(wrong_signature.to_string()));
+    assert!(read(name, &format!("{first}\n\n")).err() == Some(wrong_signature.to_string()));
+    assert!(read("x-46b9dd2b0ba88d13", "{\"name\":\"x-46b9dd2b0ba88d13\"}\n\n").err()
+        == Some(wrong_signature.to_string()));
+    assert!(read("x-46b9dd2b0ba88d13", "{\"name\":\"x-46b9dd2b0ba88d13\",\"key\":\"!\"}\n\n").err()
+        == Some(wrong_signature.to_string()));
+    let key_number = first.replace("\"key\":\"", "\"key\":7,\"x\":\"");
+    assert!(read(name, &write(&key_number, &key, &random)).err()
+        == Some("key isn't a text".to_string()));
+    let name_number = first.replace("\"name\":\"", "\"name\":9,\"x\":\"");
+    assert!(read(name, &write(&name_number, &key, &random)).err()
+        == Some("name isn't a text".to_string()));
+    let bad_at = first.replace("\"at\":1798028160", "\"at\":\"x\"");
+    assert!(read(name, &write(&bad_at, &key, &random)).err()
+        == Some("at isn't a whole number".to_string()));
+    let bad_sure = first.replace("\"sure\":1798027860", "\"sure\":[]");
+    assert!(read(name, &write(&bad_sure, &key, &random)).err()
+        == Some("sure isn't a whole number".to_string()));
+    let bad_left = first.replace("\"left\":false", "\"left\":0");
+    assert!(read(name, &write(&bad_left, &key, &random)).err()
+        == Some("left isn't true or false".to_string()));
+    let short_name = name_of("x", b"abc");
+    let short_first = line(&short_name, 1798028160, 1798027860, b"abc", &log);
+    let short_text = write(&short_first, &key, &random);
+    assert!(read(&short_name, &short_text).err() == Some(wrong_signature.to_string()));
+    let long_bytes = vec![0u8; 2593];
+    let long_name = name_of("x", &long_bytes);
+    let long_first = line(&long_name, 1798028160, 1798027860, &long_bytes, &log);
+    let long_text = write(&long_first, &key, &random);
+    assert!(read(&long_name, &long_text).err() == Some(wrong_signature.to_string()));
+    let no_at = first.replace("\"at\":1798028160,", "");
+    match read(name, &write(&no_at, &key, &random)) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 0);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == no_at);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let no_sure = first.replace("\"sure\":1798027860,", "");
+    match read(name, &write(&no_sure, &key, &random)) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 0);
+            assert!(!it.left);
+            assert!(it.line == no_sure);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let no_left = first.replace("\"left\":false,\"key\":", "\"key\":");
+    match read(name, &write(&no_left, &key, &random)) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == no_left);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+}
+
+fn a_newer_form_counts() {
+    let key = Private::new(&[7; 32]);
+    let public = key.public().bytes();
+    let name = "attic-7f7bb53ba29f3ca9";
+    let log = the_log();
+    let first = line(name, 1798028160, 1798027860, public, &log);
+    let newer = first
+        .replace("\"form\":1", "\"form\":2,\"new\":[7]")
+        .replace("\"state\":", "\"what\":");
+    let packet_text = write(&newer, &key, &[9; 32]);
+    assert!(read_log(&newer).err()
+        == Some("this has form 2, and this program knows form 1".to_string()));
+    match read(name, &packet_text) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == newer);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let no_form = first.replace("\"form\":1,", "");
+    match read(name, &write(&no_form, &key, &[9; 32])) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == no_form);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let odd_form = first.replace("\"form\":1", "\"form\":\"x\"");
+    match read(name, &write(&odd_form, &key, &[9; 32])) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == odd_form);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let bad_state = first.replace("\"state\":{", "\"state\":7,\"other\":{");
+    match read(name, &write(&bad_state, &key, &[9; 32])) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(!it.left);
+            assert!(it.line == bad_state);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+    let left_first = line(name, 1798028160, 1798027860, public, &Log::new());
+    let left_text = write(&left_first, &key, &[9; 32]);
+    match read(name, &left_text) {
+        Ok(it) => {
+            assert!(it.name == name);
+            assert!(it.at == 1798028160);
+            assert!(it.sure == 1798027860);
+            assert!(it.left);
+            assert!(it.line == left_first);
+        }
+        Err(reason) => {
+            assert!(reason == "");
+        }
+    }
+}

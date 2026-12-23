@@ -16,3 +16,5 @@ lib git process dates
 test t_git process git
 test t_answer machine board texts answer
 test t_home base64 mldsa machine texts home
+lib packet base64 json shake mldsa machine board texts
+test t_packet shake mldsa machine texts packet

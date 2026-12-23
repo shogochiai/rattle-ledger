@@ -271,3 +271,27 @@ text: `megabytes` takes the number behind `MemTotal:` at the beginning of a line
   for a folder in its place. If the time of the file can't be told it counts as `wall`.
 tests: t_home::how_large_a_machine_is, t_home::what_its_program_says, t_home::a_program_that_is_silent,
   t_home::a_file_that_cant_be_read
+[REQ_PACKET_NAME]
+title: Names made of a key
+text: A name is a label, `-`, and the first 8 bytes of SHAKE256 of the public key as 16 small hexadecimal digits. The label
+  is made from the first 15 characters of the word: A to Z become small, each character that is neither a to z nor 0 to 9
+  becomes `-`, and every `-` at the beginning and end goes away; when nothing is left the label is `machine`.
+  `is_name_of` says whether a name ends with `-` and those 16 digits of the public key, with any text before them.
+tests: t_packet::a_name_is_made_of_the_key
+[REQ_PACKET_WRITE]
+title: Writing a packet
+text: `line` writes the object with `form` 1, the name quoted, `at`, `sure`, `left` from the log's state, the public key in
+  base64 quoted, and `texts::log_text` of the log, without blanks and in that order. `write` gives the line, a newline, the
+  base64 of `Private::sign` over the line with context `rattle-ledger 1` and the random bytes, and a newline.
+tests: t_packet::the_first_line, t_packet::a_packet_comes_back
+[REQ_PACKET_READ]
+title: Reading a packet
+text: `read(place, text)` gives the packet when the text is two lines each with a newline at its end and nothing more, the
+  first line is JSON, its `name` is the place and a name of the bytes `key` stands for, the second line is the base64
+  signature of the first line by that 2592-byte key, and `at` and `sure` are whole numbers and `left` is true or false. The
+  packet has the place as its name, the times and `left` from the line, and that line; the form and the state are not
+  looked at. Otherwise the errors are `this isn't two lines`, the error of `json::read`, the errors of `texts::text`,
+  `this name isn't that of the key`, `the signature doesn't hold`, and the errors of `texts::whole` and `texts::flag`. A
+  value that isn't an object has no names, a key that isn't base64 stands for no bytes, a key that isn't 2592 bytes has
+  signed nothing, and a second line that isn't base64 is no signature.
+tests: t_packet::nobody_elses_packet_counts, t_packet::other_packets_are_refused, t_packet::a_newer_form_counts

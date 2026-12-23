@@ -33,3 +33,5 @@ The unit `git` is the board: a git repository that machines share, and this mach
 The unit `answer` turns what is known of all machines and the time into the one plain text that a person, or a program that reads as a person does, reads.
 
 The unit `home` reads and writes the files of one machine's folder: its lock, settings, keys, own record, page key, size and what its program says now.
+
+The unit `packet` writes and reads the packet: the two lines by which a machine says what it is at, and how the others know that it was this machine.
