@@ -3,6 +3,8 @@ from rattle-std 2bbe57c6f6b1b8c277abdab7102b54e1f1aa68a5b536a2f4fca13281f1dbd4ae
 lib machine
 lib board
 lib claim board
+lib page shake
 test t_machine machine
 test t_board board
 test t_claim board claim
+test t_page page

@@ -1,0 +1,306 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+use page::{Asked, Question, ask, asked, reply, serve, written};
+use std::cell::Cell;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::thread;
+use std::time::{Duration, Instant};
+
+fn main() {
+    what_is_asked();
+    what_is_no_question();
+    what_is_answered();
+    who_knows_the_key();
+    the_page_answers();
+    a_question_comes_in_parts();
+    much_behind_the_head();
+    a_client_that_leaves_early();
+    nobody_holds_the_page();
+    nobody_answers();
+}
+
+fn page_text() -> String {
+    "all is well\n".to_string()
+}
+
+fn whole(method: &str, path: &str, key: &str) -> Asked {
+    Asked::Whole(Question {
+        method: method.to_string(),
+        path: path.to_string(),
+        key: key.to_string(),
+    })
+}
+
+/// METHOD|PATH|KEY, part, or refused STATUS.
+fn described(state: &Asked) -> String {
+    match state {
+        Asked::Part => "part".to_string(),
+        Asked::Whole(question) => format!("{}|{}|{}", question.method, question.path, question.key),
+        Asked::Refused(status) => format!("refused {status}"),
+    }
+}
+
+fn ok_page() -> &'static str {
+    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 12\r\n\r\nall is well\n"
+}
+
+fn listen() -> (TcpListener, u16) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    (listener, port)
+}
+
+fn read_all(stream: &mut TcpStream) -> String {
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    let mut bytes = Vec::new();
+    stream.read_to_end(&mut bytes).unwrap();
+    String::from_utf8_lossy(bytes.as_slice()).to_string()
+}
+
+fn reply_counted(state: &Asked, key: &str, made: &Cell<u32>) -> Vec<u8> {
+    reply(state, key, || {
+        made.set(made.get().saturating_add(1));
+        "all is well\n".to_string()
+    })
+}
+
+fn what_is_asked() {
+    let request = b"GET / HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nAuthorization: Bearer abc\r\n\r\n";
+    assert!(described(&asked(request)) == "GET|/|abc");
+    let behind =
+        b"POST /a?b HTTP/1.0\r\n\r\nGET / HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n";
+    assert!(described(&asked(behind)) == "POST|/a?b|");
+    let cases: [(&str, &str); 12] = [
+        ("authorization:Bearer abc", "abc"),
+        ("AUTHORIZATION: \t Bearer a b ", "a b"),
+        ("Authorization: Bearer a:b", "a:b"),
+        ("AuThOrIzAtIoN: Bearer abc", "abc"),
+        ("Authorization: bearer abc", ""),
+        ("Authorization: Basic abc", ""),
+        ("Authorization", ""),
+        ("no colon here\r\nAuthorization: Bearer abc", "abc"),
+        ("X-Authorization: Bearer abc", ""),
+        ("Authorization: Bearer one\r\nAuthorization: Bearer two", "one"),
+        ("Authorization: Basic x\r\nAuthorization: Bearer two", ""),
+        ("Authorization: Basic x\r\nAuthorization: Bearer two\r\nX: y", ""),
+    ];
+    for (line, expected) in cases {
+        let request = format!("GET / HTTP/1.1\r\n{line}\r\n\r\n");
+        assert!(described(&asked(request.as_bytes())) == format!("GET|/|{expected}"));
+    }
+    assert!(described(&asked(b"GET / HTTP/1.1\r\nAuthorization: Basic abc\r\n\r\n")) == "GET|/|");
+    assert!(described(&asked(b"GET / HTTP/1.1\r\nnot a header\r\nAuthorization: Bearer abc\r\n\r\n")) == "GET|/|abc");
+}
+
+fn what_is_no_question() {
+    assert!(described(&asked(b"")) == "part");
+    assert!(described(&asked(b"GET / HTTP/1.1\r\nHost: x\r\n")) == "part");
+    assert!(described(&asked(b"GET / HTTP/1.1\n\n")) == "part");
+    let exact = vec![b'x'; 16384];
+    assert!(described(&asked(&exact)) == "part");
+    let too_many = vec![b'x'; 16385];
+    assert!(described(&asked(&too_many)) == "refused 431");
+    let bad: [&[u8]; 7] = [
+        &b"\r\n\r\n"[..],
+        &b"GET /\r\n\r\n"[..],
+        &b"GET  / HTTP/1.1\r\n\r\n"[..],
+        &b"GET / HTTP/2\r\n\r\n"[..],
+        &b"GET / HTTP/1.1 x\r\n\r\n"[..],
+        &b"GET  HTTP/1.1\r\n\r\n"[..],
+        &b" / HTTP/1.1\r\n\r\n"[..],
+    ];
+    for line in bad {
+        assert!(described(&asked(line)) == "refused 400");
+    }
+    assert!(described(&asked(b"GET /\xff HTTP/1.1\r\n\r\n")) == "GET|/\u{FFFD}|");
+    let letters = vec![b'a'; 16384];
+    let prefix: &[u8] = b"GET /";
+    let suffix: &[u8] = b" HTTP/1.1\r\n\r\n";
+    let mut request = Vec::new();
+    request.extend_from_bytes(prefix);
+    request.extend_from_bytes(&letters);
+    request.extend_from_bytes(suffix);
+    let mut path = String::from("/");
+    for _ in 0..16384 {
+        path.push('a');
+    }
+    assert!(described(&asked(request.as_slice())) == format!("GET|{path}|"));
+}
+
+fn what_is_answered() {
+    let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 3\r\n\r\né\n";
+    assert!(written(200, "é\n").as_slice() == ok.as_bytes());
+    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    assert!(written(400, "").as_slice() == bad.as_bytes());
+    let unauthorized = String::from_utf8(written(401, "")).unwrap();
+    assert!(unauthorized.split("\r\n").next().unwrap_or("") == "HTTP/1.1 401 Unauthorized");
+    let missing = String::from_utf8(written(404, "")).unwrap();
+    assert!(missing.split("\r\n").next().unwrap_or("") == "HTTP/1.1 404 Not Found");
+    let large = String::from_utf8(written(431, "")).unwrap();
+    assert!(large.split("\r\n").next().unwrap_or("") == "HTTP/1.1 431 Request Header Fields Too Large");
+    let other = String::from_utf8(written(500, "")).unwrap();
+    assert!(other.split("\r\n").next().unwrap_or("") == "HTTP/1.1 500 Bad Request");
+}
+
+fn who_knows_the_key() {
+    let needed = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 16\r\n\r\na key is needed\n";
+    let only = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 20\r\n\r\nthere is only GET /\n";
+    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    let too_large = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    assert!(reply(&whole("GET", "/", "abc"), "abc", page_text).as_slice() == ok_page().as_bytes());
+    assert!(reply(&whole("GET", "/", ""), "abc", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&whole("GET", "/", "ab"), "abc", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&whole("GET", "/", "abcd"), "abc", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&whole("POST", "/", "x"), "abc", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&whole("GET", "/x", "abc"), "abc", page_text).as_slice() == only.as_bytes());
+    assert!(reply(&whole("POST", "/", "abc"), "abc", page_text).as_slice() == only.as_bytes());
+    assert!(reply(&whole("GET", "", "abc"), "abc", page_text).as_slice() == only.as_bytes());
+    assert!(reply(&whole("GET", "/x", ""), "abc", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&Asked::Part, "abc", page_text).as_slice() == bad.as_bytes());
+    assert!(reply(&Asked::Refused(400), "abc", page_text).as_slice() == bad.as_bytes());
+    assert!(reply(&Asked::Refused(431), "abc", page_text).as_slice() == too_large.as_bytes());
+    assert!(reply(&whole("GET", "/", ""), "", page_text).as_slice() == needed.as_bytes());
+    assert!(reply(&whole("GET", "/", "abc"), "", page_text).as_slice() == needed.as_bytes());
+    let made = Cell::new(0);
+    let _ = reply_counted(&Asked::Part, "abc", &made);
+    let _ = reply_counted(&Asked::Refused(431), "abc", &made);
+    let _ = reply_counted(&whole("GET", "/", "bad"), "abc", &made);
+    let _ = reply_counted(&whole("GET", "/x", "abc"), "abc", &made);
+    assert!(made.get() == 0);
+    let answer = reply_counted(&whole("GET", "/", "abc"), "abc", &made);
+    assert!(made.get() == 1);
+    assert!(answer.as_slice() == ok_page().as_bytes());
+}
+
+fn the_page_answers() {
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, 60_000, "abc", page_text);
+        }
+    });
+    assert!(ask(port, "abc").unwrap() == "all is well\n");
+    assert!(ask(port, "abd").unwrap() == "a key is needed\n");
+    handle.join().unwrap();
+}
+
+fn a_question_comes_in_parts() {
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve(stream, 60_000, "abc", page_text);
+    });
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    for part in ["GET / HT", "TP/1.1\r\nAuthorization: Bear", "er abc\r\n\r", "\n"] {
+        client.write_all(part.as_bytes()).unwrap();
+        thread::sleep(Duration::from_millis(20));
+    }
+    let answer = read_all(&mut client);
+    assert!(answer.as_str() == ok_page());
+    drop(client);
+    handle.join().unwrap();
+}
+
+fn much_behind_the_head() {
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        serve(stream, 60_000, "abc", page_text);
+    });
+    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    let mut message = Vec::new();
+    let head: &[u8] =
+        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n";
+    message.extend_from_bytes(head);
+    let tail = vec![b'x'; 200_000];
+    message.extend_from_bytes(&tail);
+    client.write_all(message.as_slice()).unwrap();
+    let answer = read_all(&mut client);
+    assert!(answer.as_str() == ok_page());
+    drop(client);
+    handle.join().unwrap();
+}
+
+fn a_client_that_leaves_early() {
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = listener.accept().unwrap();
+            serve(stream, 60_000, "abc", page_text);
+        }
+    });
+    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
+    for payload in [&b""[..], &b"GET / HT"[..]] {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        if !payload.is_empty() {
+            client.write_all(payload).unwrap();
+        }
+        client.shutdown(Shutdown::Write).unwrap();
+        let answer = read_all(&mut client);
+        assert!(answer.as_str() == bad);
+        drop(client);
+    }
+    handle.join().unwrap();
+}
+
+fn nobody_holds_the_page() {
+    let cases: [(&[u8], &str); 3] = [
+        (&b""[..], ""),
+        (&b"GET / HT"[..], ""),
+        (&b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n"[..], ok_page()),
+    ];
+    for (payload, expected) in cases {
+        let (listener, port) = listen();
+        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        if !payload.is_empty() {
+            client.write_all(payload).unwrap();
+        }
+        let started = Instant::now();
+        serve(server, 200, "abc", page_text);
+        let elapsed = started.elapsed();
+        assert!(elapsed.as_millis() >= 190);
+        let answer = read_all(&mut client);
+        assert!(answer.as_str() == expected);
+        drop(client);
+    }
+}
+
+fn nobody_answers() {
+    let (listener, port) = listen();
+    drop(listener);
+    assert!(ask(port, "abc").is_err());
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut one = [0u8; 1];
+        let _ = stream.peek(&mut one);
+    });
+    assert!(ask(port, "abc").is_err());
+    handle.join().unwrap();
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut one = [0u8; 1];
+        let _ = stream.peek(&mut one);
+    });
+    let big = String::from_utf8(vec![b'k'; 4_000_000]).unwrap();
+    assert!(ask(port, &big).is_err());
+    handle.join().unwrap();
+    let (listener, port) = listen();
+    let handle = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut bytes = [0u8; 62];
+        stream.read_exact(&mut bytes).unwrap();
+        let expected: &[u8] =
+            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n";
+        let matches = bytes.as_slice() == expected;
+        stream.write_all(b"SSH-2.0-x\r\n").unwrap();
+        matches
+    });
+    let answer = ask(port, "abc").unwrap();
+    assert!(answer == "");
+    assert!(handle.join().unwrap());
+}

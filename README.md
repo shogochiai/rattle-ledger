@@ -24,3 +24,5 @@ repository is kept by luci.rt, which measures all this before it accepts a chang
 
 The program `ledger` does what the model says, with files, git and a page. `docs/formats.md` says what it reads and
 writes, and `docs/running.md` how it is run on a machine.
+
+The unit `page` serves one page of plain text at a port of its own machine, for whoever knows its key.
