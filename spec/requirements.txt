@@ -153,3 +153,47 @@ text: `log_text` writes a log as the end of an object that somebody has begun: `
   name, mine, then the log and a newline. `quoted` writes a text as JSON has it. `read_log` and `read_own` give back
   what was written, and writing that gives the same text again.
 tests: t_texts::transactions_come_back, t_texts::what_a_home_keeps
+[REQ_GIT_SAYS]
+title: What git's words mean
+text: `why` of a `Said` whose end is `End::TimeUp` is `git: no answer within a minute`, whatever it said. Otherwise
+  it is `git: ` and the first line that begins with `fatal: `, or if there is none the first that begins with `error: `,
+  or else the first that begins with `remote: `, or else `it ended without a word`. If that line has `Authentication
+  failed`, `could not read Username` or `error: 403` in it, `. Its login isn't taken there` follows. `is_private` gives
+  `Everybody can read this board, so this machine writes nothing there. Make its repository private.` when git ended
+  with 0, gives `Ok` when it ended otherwise and said `could not read Username` anywhere, and otherwise gives the `why`
+  as its error, also for a git that took too long. `time` finds the last line that has `<= recv header: date: `, in any letters, takes what follows it
+  without blanks around it, and reads it with `dates::read_http`; a last line whose date isn't one gives nothing but
+  leaves an earlier one that is, and a send header or no text gives None. `places` reads for each place a header of a
+  name, a value and a size with single blanks between them, or a blank size for 0, then exactly that many bytes of text
+  and a newline, with bytes that aren't UTF-8 in the text as FFFD; it gives None for a header without those fields or
+  with another blank, a size
+  that isn't decimal or is too large, or text or its newline that is missing, and no output gives no places.
+tests: t_git::what_a_failure_says, t_git::who_can_read_a_board, t_git::when_a_server_answered, t_git::what_a_listing_says
+[REQ_GIT_LOOK]
+title: The copy and a look
+text: `kept` gives None when the home has no copy, and after a look gives the places that were fetched. `look` makes
+  an empty bare copy in the folder `board` if there is none, fetches the places, prunes what was replaced, and gives
+  them with the time from what the server answered, or with None if it told no time. A copy whose config is broken
+  makes the next look fail, and the look after that finds what is there; after the folder `board` is removed, the next
+  look finds it at once. A place whose ref has parts as `a/b` or lies on a blob is still found, with the commit's
+  message as its text and with an empty text for the blob. When the board's address or the home is a folder that
+  doesn't exist, a look fails with a sentence that begins `git: fatal: `. Git runs with trace on so a server's date is
+  seen, and its commits are by `ledger`.
+tests: t_git::two_machines_share_a_board, t_git::things_that_are_no_texts, t_git::a_board_that_isnt_there,
+  t_git::a_broken_copy, t_git::a_board_that_tells_the_time
+[REQ_GIT_PUT]
+title: Writing a value or a place
+text: `value` of a text of the home gives git's forty hex digits for a commit without a parent, with the empty tree
+  and the file's text as its message, and gives the name without a trailing newline; it is an error for a file that
+  isn't there. `put` writes a value into a place only if `there` is still in it, or if nothing is in it and `there` is
+  empty; a place on a board that has none is written with an empty `there`. A wrong `there`, whether the place is
+  absent or has another value, fails and writes nothing, and the value of the place is replaced when `there` is the
+  value that was there. Before a write to an address that doesn't begin with `/`, `put` looks at the board without a
+  login, not asking a credential helper of the home: a board that everybody can read, through `file://`, a relative
+  path or an HTTP answer of 200, fails with the sentence of `is_private` and git is not asked to write. A board that
+  asks for a login lets the push ask, and even after `core.askPass` names a program that would actually answer, the
+  push still fails with a sentence that has `could not read Username` in it and ends with `. Its login isn't taken
+  there`. A missing board makes `put` fail with a sentence that begins `git: fatal: `, and a look after a ref was
+  deleted finds no place.
+tests: t_git::two_machines_share_a_board, t_git::a_board_that_isnt_there, t_git::everybody_can_read_it,
+  t_git::a_board_that_asks_for_a_login, t_git::a_board_that_tells_the_time

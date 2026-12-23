@@ -1,0 +1,325 @@
+//! The board: a git repository that machines share, and this machine's copy of it.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use process::{End, Limits, Program};
+
+pub struct Board {
+    pub address: String,
+    pub home: String,
+}
+
+pub struct Place {
+    pub name: String,
+    pub value: String,
+    pub text: String,
+}
+
+pub struct Look {
+    pub places: Vec<Place>,
+    pub time: Option<u64>,
+}
+
+pub struct Said {
+    pub end: End,
+    pub output: Vec<u8>,
+}
+
+fn copy_folder(home: &str) -> String {
+    format!("{home}/board")
+}
+
+fn words(parts: &[&str]) -> Vec<String> {
+    parts.iter().map(|word| word.to_string()).collect()
+}
+
+fn git_names() -> Vec<String> {
+    let fixed = [
+        "LC_ALL=C",
+        "GIT_TERMINAL_PROMPT=0",
+        "GIT_ASKPASS=",
+        "GIT_TRACE_CURL=1",
+        "GIT_TRACE_CURL_NO_DATA=1",
+        "GIT_AUTHOR_NAME=ledger",
+        "GIT_AUTHOR_EMAIL=ledger",
+        "GIT_COMMITTER_NAME=ledger",
+        "GIT_COMMITTER_EMAIL=ledger",
+    ];
+    process::own_names()
+        .into_iter()
+        .filter(|name| !["GIT_", "LC_ALL="].iter().any(|prefix| name.starts_with(*prefix)))
+        .chain(fixed.iter().map(|name| name.to_string()))
+        .collect()
+}
+
+fn run_git(folder: &str, extra: &[String]) -> Said {
+    let words: Vec<String> = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
+        .iter()
+        .map(|word| word.to_string())
+        .chain(extra.iter().cloned())
+        .collect();
+    let program = Program {
+        words,
+        folder: folder.to_string(),
+        names: git_names(),
+        fence: None,
+    };
+    let limits = Limits { millis: 60_000, bytes: 16_777_216 };
+    match process::run(&program, &limits, || true) {
+        Ok(ended) => Said { end: ended.end, output: ended.output },
+        Err(reason) => Said {
+            end: End::Unwanted,
+            output: format!("fatal: {reason}").into_bytes(),
+        },
+    }
+}
+
+fn went_well(end: &End) -> bool {
+    end == &End::Exited(0)
+}
+
+fn text_of(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn first_line<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
+    text.lines().find(|line| line.starts_with(prefix))
+}
+
+fn first_reason(text: &str) -> Option<&str> {
+    first_line(text, "fatal: ")
+        .or_else(|| first_line(text, "error: "))
+        .or_else(|| first_line(text, "remote: "))
+}
+
+fn mentions_login(line: &str) -> bool {
+    ["Authentication failed", "could not read Username", "error: 403"]
+        .iter()
+        .any(|mark| line.contains(*mark))
+}
+
+fn with_reason(line: &str) -> String {
+    if mentions_login(line) {
+        format!("git: {line}. Its login isn't taken there")
+    } else {
+        format!("git: {line}")
+    }
+}
+
+impl Said {
+    pub fn why(&self) -> String {
+        if &self.end == &End::TimeUp {
+            return "git: no answer within a minute".to_string();
+        }
+        let text = text_of(&self.output);
+        match first_reason(&text) {
+            Some(line) => with_reason(line),
+            None => "git: it ended without a word".to_string(),
+        }
+    }
+
+    pub fn is_private(&self) -> Result<(), String> {
+        if &self.end == &End::Exited(0) {
+            return Err("Everybody can read this board, so this machine writes nothing there. Make its repository private.".to_string());
+        }
+        if text_of(&self.output).contains("could not read Username") {
+            Ok(())
+        } else {
+            Err(self.why())
+        }
+    }
+}
+
+fn after_recv_date(line: &str) -> Option<String> {
+    let prefix = "<= recv header: date: ";
+    let lower = line.to_ascii_lowercase();
+    let (before, _) = lower.split_once(prefix)?;
+    let skip = before.chars().count().saturating_add(prefix.len());
+    Some(line.chars().skip(skip).collect())
+}
+
+pub fn time(text: &str) -> Option<u64> {
+    let mut found = None;
+    for line in text.lines() {
+        if let Some(rest) = after_recv_date(line) {
+            if let Some(when) = dates::read_http(rest.trim()) {
+                found = Some(when);
+            }
+        }
+    }
+    found
+}
+
+fn digit_value(byte: u8) -> Option<usize> {
+    match byte {
+        b'0'..=b'9' => Some(byte.saturating_sub(b'0') as usize),
+        _ => None,
+    }
+}
+
+fn read_size(bytes: &[u8]) -> Option<usize> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    if text.is_empty() {
+        return Some(0);
+    }
+    if !bytes.iter().all(|byte| digit_value(*byte).is_some()) {
+        return None;
+    }
+    text.parse::<usize>().ok()
+}
+
+fn take_place(rest: &[u8]) -> Option<(Place, &[u8])> {
+    let line_end = rest.iter().position(|byte| *byte == b'\n')?;
+    let (header, with_newline) = rest.split_at(line_end);
+    let (_, after_line) = with_newline.split_at(1);
+    let parts: Vec<&[u8]> = header.split(|byte| *byte == b' ').collect();
+    let (name, value, size_text) = match parts.as_slice() {
+        [name, value, size] => (*name, *value, *size),
+        _ => return None,
+    };
+    let size = read_size(size_text)?;
+    let (text_bytes, from_text) = after_line.split_at_checked(size)?;
+    let (newline, after) = from_text.split_first()?;
+    if *newline != b'\n' {
+        return None;
+    }
+    Some((
+        Place { name: text_of(name), value: text_of(value), text: text_of(text_bytes) },
+        after,
+    ))
+}
+
+pub fn places(output: &[u8]) -> Option<Vec<Place>> {
+    let mut rest = output;
+    let mut all = Vec::new();
+    loop {
+        if rest.is_empty() {
+            return Some(all);
+        }
+        let (place, more) = take_place(rest)?;
+        all.push(place);
+        rest = more;
+    }
+}
+
+fn put_done(said: Said) -> Result<(), String> {
+    if went_well(&said.end) {
+        Ok(())
+    } else {
+        Err(said.why())
+    }
+}
+
+fn new_copy(home: &str) -> Said {
+    let copy = copy_folder(home);
+    let _ = std::fs::remove_dir_all(copy.as_str());
+    let _ = std::fs::create_dir(copy.as_str());
+    run_git(&copy, &words(&["init", "--quiet", "--bare", "."]))
+}
+
+impl Board {
+    pub fn kept(&self) -> Option<Vec<Place>> {
+        let extra = words(&[
+            "for-each-ref",
+            "--format=%(refname:lstrip=2) %(objectname) %(contents:size)%0a%(contents)",
+            "refs/places",
+        ]);
+        let said = run_git(&copy_folder(&self.home), &extra);
+        if went_well(&said.end) {
+            places(&said.output)
+        } else {
+            None
+        }
+    }
+
+    fn fetch(&self) -> Said {
+        run_git(
+            &copy_folder(&self.home),
+            &words(&[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--prune",
+                "--no-write-fetch-head",
+                self.address.as_str(),
+                "+refs/luci/nodes/*:refs/places/*",
+            ]),
+        )
+    }
+
+    fn fetched(&self, said: &Said) -> Option<Vec<Place>> {
+        if went_well(&said.end) {
+            self.kept()
+        } else {
+            None
+        }
+    }
+
+    fn repair(&self) {
+        let said = run_git(
+            &self.home,
+            &words(&["ls-remote", self.address.as_str(), "HEAD"]),
+        );
+        if went_well(&said.end) {
+            let _ = new_copy(&self.home);
+        }
+    }
+
+    pub fn look(&self) -> Result<Look, String> {
+        let copy = copy_folder(&self.home);
+        if !std::fs::metadata(copy.as_str()).is_ok() {
+            let made = new_copy(&self.home);
+            if !went_well(&made.end) {
+                return Err(made.why());
+            }
+        }
+        let said = self.fetch();
+        if let Some(places) = self.fetched(&said) {
+            let _ = run_git(&copy_folder(&self.home), &words(&["prune", "--expire=now"]));
+            return Ok(Look { places, time: time(&text_of(&said.output)) });
+        }
+        self.repair();
+        Err(said.why())
+    }
+
+    fn without_login(&self) -> Result<(), String> {
+        let said = run_git(
+            &self.home,
+            &words(&["-c", "credential.helper=", "ls-remote", self.address.as_str(), "HEAD"]),
+        );
+        said.is_private()
+    }
+
+    pub fn value(&self, file: &str) -> Result<String, String> {
+        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let extra: Vec<String> = ["commit-tree", tree, "-F"]
+            .iter()
+            .map(|word| word.to_string())
+            .chain(std::iter::once(format!("../{file}")))
+            .collect();
+        let said = run_git(&copy_folder(&self.home), &extra);
+        if went_well(&said.end) {
+            let text = text_of(&said.output);
+            Ok(text.trim_end_matches('\n').to_string())
+        } else {
+            Err(said.why())
+        }
+    }
+
+    pub fn put(&self, name: &str, there: &str, value: &str) -> Result<(), String> {
+        if !self.address.starts_with('/') {
+            self.without_login()?;
+        }
+        let reference = format!("refs/luci/nodes/{name}");
+        let lease = format!("--force-with-lease={reference}:{there}");
+        let target = format!("{value}:{reference}");
+        let extra: Vec<String> = ["push", "--quiet", "--atomic"]
+            .iter()
+            .map(|word| word.to_string())
+            .chain(std::iter::once(lease))
+            .chain([self.address.as_str(), target.as_str()].iter().map(|word| word.to_string()))
+            .collect();
+        let said = run_git(&copy_folder(&self.home), &extra);
+        put_done(said)
+    }
+}

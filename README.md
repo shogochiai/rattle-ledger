@@ -27,3 +27,5 @@ The program `ledger` does what the model says, with files, git and a page. `docs
 writes, and `docs/running.md` how it is run on a machine.
 
 The unit `page` serves one page of plain text at a port of its own machine, for whoever knows its key.
+
+The unit `git` is the board: a git repository that machines share, and this machine's copy of it.

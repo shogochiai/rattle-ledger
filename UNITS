@@ -10,3 +10,5 @@ test t_board board
 test t_claim board claim
 test t_page page
 test t_texts json machine texts
+lib git process dates
+test t_git process git
