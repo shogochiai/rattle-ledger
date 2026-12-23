@@ -14,6 +14,7 @@ with short proofs. Three units are that model in Rattle, and their theorems have
 
 - `machine`: what a machine is at. Nobody sets that. It is the fold of the machine's transactions, and those are the
   differences between what was told last and what its daemons' program says now.
+- `texts`: the JSON texts that the program reads and writes, turned into the types of `machine` and back.
 - `board`: what a machine knows of all others, the clock that they have in common, who is silent, when a machine writes and
   when it reads, and how it sees that somebody else has its key.
 - `claim`: who has a work, and when a work is free again.

@@ -4,7 +4,9 @@ lib machine
 lib board
 lib claim board
 lib page shake
+lib texts json machine
 test t_machine machine
 test t_board board
 test t_claim board claim
 test t_page page
+test t_texts json machine texts

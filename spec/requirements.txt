@@ -80,7 +80,6 @@ text: A work without a claim is free. One's own claim is one's own, however old 
   no packet is known it is the time of the claim.
 tests: t_claim::a_work_without_a_claim_is_free, t_claim::the_own_claim_is_mine, t_claim::a_living_holder_keeps_its_claim,
   t_claim::a_silent_holder_lets_go
-
 [REQ_PAGE_QUESTION]
 title: What a connection asks
 text: The head of a question is what stands before the first `\r\n\r\n`. While there is none, `asked` gives `Part`,
@@ -118,3 +117,39 @@ text: `serve` reads in parts until `asked` gives something other than `Part` or 
   answers `SSH-2.0-x\r\n` gives an empty text.
 tests: t_page::the_page_answers, t_page::a_question_comes_in_parts, t_page::much_behind_the_head,
   t_page::a_client_that_leaves_early, t_page::nobody_holds_the_page, t_page::nobody_answers
+[REQ_TEXTS_NAMES]
+title: What stands under a name
+text: `text`, `whole` and `flag` give what stands under a name of an object: a text, a whole number or a truth; when
+  the name is missing they give "", 0 and false. Another kind gives `NAME isn't a text`, `NAME isn't a whole number` or
+  `NAME isn't true or false`, and a number too large for a u64 is not a whole number. A list asked for must be a list of
+  at most 100 items, or `NAME isn't a list`, or `NAME has more than 100 items`.
+tests: t_texts::what_stands_under_a_name, t_texts::each_name_has_its_kind, t_texts::long_texts_and_many_daemons
+[REQ_TEXTS_READ]
+title: Reading the texts
+text: `json::read` reads the text and its error goes on. Every text is an object, or gives `this isn't an object`, and
+  every text but settings has `form` 1, or gives `this has form 2, and this program knows form 1` with the form that
+  stands there. `read_now`
+  reads program, processors, memory, still and daemons of doings: a doing with non-empty work is at work, step and title,
+  and otherwise free after ended. A log has a state with those five and left, and daemons with since and began too, and
+  transactions with time and the first of enter, is, note or leave; the state, a daemon, a transaction, enter and is are
+  objects, or give `state isn't an object`, `a daemon isn't an object`, `a transaction isn't an object`,
+  `enter isn't an object` and `is isn't an object`; a transaction with none or `leave` false gives `a transaction is of
+  no known kind`, and daemon places count from 1 with 0 as 1. `read_own` reads that and name and mine, a list of texts,
+  or `mine isn't a list` and `mine isn't a list of texts`. `read_settings` reads board, label and port, takes 0 as 8471
+  and refuses a port above 65535 with `port is more than 65535` and a board with a login between `://` and the next `/`
+  or the end with `the address of the board has a login in it. git has its own, so take it out`. A text that is cut
+  after 200 characters keeps its first 200: still keeps 200 characters and loses the last of 201, and a program of
+  200,000 characters is read as its first 200. Other texts, such as `name`, are taken whole. Lists hold at most 100
+  items: 100 are read and 101 give `daemons has more than 100 items`.
+tests: t_texts::what_a_program_says, t_texts::transactions_come_back, t_texts::what_a_home_keeps,
+  t_texts::what_a_person_sets, t_texts::long_texts_and_many_daemons, t_texts::each_name_has_its_kind,
+  t_texts::other_texts_are_refused
+[REQ_TEXTS_WRITE]
+title: Writing the texts
+text: `log_text` writes a log as the end of an object that somebody has begun: `"state":`, the state, `,"log":[`, the
+  transactions with commas between them, and `]}`. There are no blanks and all names are written, in the order shown:
+  state program, processors, memory, still, left and daemons; each daemon its work, step, title or ended, then since and
+  began; each transaction time and enter, is (with daemon counted from 1), note or leave. `write_own` writes form 1,
+  name, mine, then the log and a newline. `quoted` writes a text as JSON has it. `read_log` and `read_own` give back
+  what was written, and writing that gives the same text again.
+tests: t_texts::transactions_come_back, t_texts::what_a_home_keeps
