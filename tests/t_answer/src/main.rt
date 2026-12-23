@@ -1,0 +1,439 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+use answer::{Seen, answer};
+use board::{Known, Packet};
+use machine::{Change, Daemon, Doing, Log, Now, State};
+use texts::log_text;
+
+fn main() {
+    the_whole_answer();
+    an_answer_without_the_board();
+    an_old_look_is_told();
+    how_long_something_is();
+    what_is_empty_is_left_out();
+    the_newest_twenty();
+    a_time_far_ahead();
+    everybody_is_past();
+    nobody_is_known();
+}
+
+fn present() -> u64 {
+    1798028400
+}
+
+fn at(work: &str, step: &str, title: &str) -> Doing {
+    Doing::At { work: work.to_string(), step: step.to_string(), title: title.to_string() }
+}
+
+fn free(ended: &str) -> Doing {
+    Doing::Free { ended: ended.to_string() }
+}
+
+fn packet_of(name: &str, packet_at: u64, sure: u64, left: bool, log: &Log) -> Packet {
+    let mut line = String::new();
+    line.push_str("{\"form\":1,");
+    line.push_str(&log_text(log));
+    Packet { name: name.to_string(), at: packet_at, sure, left, line }
+}
+
+fn known_of(packets: Vec<Packet>) -> Known {
+    let mut known = Known::new();
+    for packet in packets {
+        known.insert(packet.name.clone(), packet);
+    }
+    known
+}
+
+fn line_n(text: &str, n: usize) -> String {
+    text.split('\n').nth(n).unwrap_or("").to_string()
+}
+
+fn event_tail(text: &str) -> String {
+    let (_, tail) = text.split_once("What happened last, newest first:\n").unwrap_or(("", ""));
+    tail.to_string()
+}
+
+fn attic_log(now: u64) -> Log {
+    let mut log = Log::new();
+    let mut said = Now {
+        program: "builder 12".to_string(),
+        processors: 8,
+        memory: 15990,
+        still: String::new(),
+        daemons: vec![at("shop 84", "planning", "the cart"), free("")],
+    };
+    log.take_in(now.saturating_sub(9000), &said);
+    said.daemons[0] = at("shop 84", "measuring", "the cart");
+    log.take_in(now.saturating_sub(4000), &said);
+    said.daemons[1] = free("shop 85: refused");
+    log.take_in(now.saturating_sub(240), &said);
+    log
+}
+
+fn barn_log(now: u64) -> Log {
+    let mut log = Log::new();
+    let mut said = Now {
+        program: "builder 11".to_string(),
+        processors: 4,
+        memory: 8000,
+        still: "the disk is full".to_string(),
+        daemons: vec![at("shop 80", "writing", "the price")],
+    };
+    log.take_in(now.saturating_sub(90000), &said);
+    said.still = String::new();
+    log.take_in(now.saturating_sub(88000), &said);
+    said.still = "the disk is full".to_string();
+    log.take_in(now.saturating_sub(87000), &said);
+    log
+}
+
+fn cellar_log(now: u64) -> Log {
+    let mut log = Log::new();
+    let said = Now {
+        program: String::new(),
+        processors: 2,
+        memory: 4000,
+        still: String::new(),
+        daemons: Vec::new(),
+    };
+    log.take_in(now.saturating_sub(700), &said);
+    log.add(now.saturating_sub(600), Change::Leave);
+    log
+}
+
+fn the_whole_answer() {
+    let now = present();
+    let attic = attic_log(now);
+    let barn = barn_log(now);
+    let cellar = cellar_log(now);
+    let attic_line = attic_log(now);
+    let dust = packet_of("dust-4", now.saturating_sub(691200), 0, false, &attic_line);
+    let loft = Packet {
+        name: "loft-5".to_string(),
+        at: now.saturating_sub(65),
+        sure: now.saturating_sub(200),
+        left: false,
+        line: "{\"form\":2}".to_string(),
+    };
+    let seen = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![
+            packet_of("attic-1", now.saturating_sub(20), now.saturating_sub(140), false, &attic),
+            packet_of("barn-2", now.saturating_sub(86700), now.saturating_sub(87000), false, &barn),
+            packet_of("cellar-3", now.saturating_sub(600), now.saturating_sub(700), true, &cellar),
+            dust,
+            loft,
+        ]),
+        read: now.saturating_sub(5),
+        unread: vec!["x".to_string(), "y/z".to_string()],
+        trouble: Vec::new(),
+    };
+    let mut expected = String::new();
+    expected.push_str("2 of 4 machines are here, 1 of their 2 daemons are at work. Board read: 5 s ago.\n");
+    expected.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    expected.push_str("\n");
+    expected.push_str("attic-1 is here, heard 20 s ago: builder 12, 8 processors, 15990 MB\n");
+    expected.push_str("  1  shop 84, the cart: measuring (for 1 h 6 min; begun 2 h 30 min ago)\n");
+    expected.push_str("  2  free for 2 h 30 min, after shop 85: refused\n");
+    expected.push_str("\n");
+    expected.push_str("barn-2 is silent since 2026-12-22T12:15:00Z, 1 d 0 h ago. When it was heard last: builder 11, 4 processors, 8000 MB\n");
+    expected.push_str("  stands still: the disk is full\n");
+    expected.push_str("  1  shop 80, the price: writing (for 55 min; begun 55 min ago)\n");
+    expected.push_str("\n");
+    expected.push_str("cellar-3 left at 2026-12-23T12:10:00Z, 10 min ago: stands by without a program, 2 processors, 4000 MB\n");
+    expected.push_str("\n");
+    expected.push_str("loft-5 is here, heard 1 min ago: what it is at can't be read: this has form 2, and this program knows form 1\n");
+    expected.push_str("\n");
+    expected.push_str("No sign for more than a week: dust-4\n");
+    expected.push_str("\n");
+    expected.push_str("These places of the board can't be read: x, y/z\n");
+    expected.push_str("\n");
+    expected.push_str("What happened last, newest first:\n");
+    expected.push_str("  2026-12-23T12:16:00Z  attic-1  daemon 2 is free, after shop 85: refused\n");
+    expected.push_str("  2026-12-23T12:10:00Z  cellar-3  leaves\n");
+    expected.push_str("  2026-12-23T12:08:20Z  cellar-3  stands by without a program, 0 daemons\n");
+    expected.push_str("  2026-12-23T11:13:20Z  attic-1  daemon 1 is at shop 84: measuring\n");
+    expected.push_str("  2026-12-23T09:50:00Z  attic-1  builder 12, 2 daemons\n");
+    expected.push_str("  2026-12-22T12:10:00Z  barn-2  stands still: the disk is full\n");
+    expected.push_str("  2026-12-22T11:53:20Z  barn-2  goes on\n");
+    expected.push_str("  2026-12-22T11:20:00Z  barn-2  builder 11, 1 daemons\n");
+    assert!(answer(&seen, now) == expected);
+}
+
+fn an_answer_without_the_board() {
+    let now = present();
+    let attic = attic_log(now);
+    let seen = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![packet_of(
+            "attic-1",
+            now.saturating_sub(20),
+            now.saturating_sub(140),
+            false,
+            &attic,
+        )]),
+        read: 0,
+        unread: Vec::new(),
+        trouble: vec!["git: fatal: x\ty".to_string(), "the\r\ndisk".to_string()],
+    };
+    let mut expected = String::new();
+    expected.push_str("! The board hasn't been read since this program began. What is said of the others is what was known before.\n");
+    expected.push_str("! git: fatal: x y\n");
+    expected.push_str("! the  disk\n");
+    expected.push_str("1 of 1 machines are here, 1 of their 2 daemons are at work. Board read: never.\n");
+    expected.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    assert!(answer(&seen, now).starts_with(&expected));
+}
+
+fn an_old_look_is_told() {
+    let now = present();
+    let attic = attic_log(now);
+    let packet = packet_of("attic-1", now.saturating_sub(20), now.saturating_sub(140), false, &attic);
+    let fresh = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![packet]),
+        read: now.saturating_sub(300),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let first = format!(
+        "1 of 1 machines are here, 1 of their 2 daemons are at work. Board read: 5 min ago.\n"
+    );
+    assert!(answer(&fresh, now).starts_with(&first));
+    let attic_again = attic_log(now);
+    let old = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![packet_of(
+            "attic-1",
+            now.saturating_sub(20),
+            now.saturating_sub(140),
+            false,
+            &attic_again,
+        )]),
+        read: now.saturating_sub(301),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let warning = "! The board was read last 5 min ago. What is said of the others is what was known then.\n";
+    assert!(answer(&old, now).starts_with(warning));
+}
+
+fn free_since_log(since: u64) -> Log {
+    Log {
+        base: State {
+            program: "p".to_string(),
+            processors: 1,
+            memory: 1,
+            still: String::new(),
+            left: false,
+            daemons: vec![Daemon { doing: free(""), since, began: since }],
+        },
+        rest: Vec::new(),
+    }
+}
+
+fn how_long_something_is() {
+    let now = present();
+    let cases: [(u64, &str); 8] = [
+        (0, "0 s"),
+        (59, "59 s"),
+        (60, "1 min"),
+        (3599, "59 min"),
+        (3600, "1 h 0 min"),
+        (86399, "23 h 59 min"),
+        (86400, "1 d 0 h"),
+        (180000, "2 d 2 h"),
+    ];
+    for (seconds, told) in cases {
+        let log = free_since_log(now.saturating_sub(seconds));
+        let packet = packet_of("attic-1", now.saturating_sub(5), now.saturating_sub(10), false, &log);
+        let seen = Seen {
+            me: "attic-1".to_string(),
+            known: known_of(vec![packet]),
+            read: now.saturating_sub(5),
+            unread: Vec::new(),
+            trouble: Vec::new(),
+        };
+        let got = answer(&seen, now);
+        assert!(line_n(&got, 4) == format!("  1  free for {told}"));
+    }
+    let ahead_log = free_since_log(now.saturating_add(50));
+    let ahead = packet_of("attic-1", now.saturating_add(40), 0, false, &ahead_log);
+    let seen = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![ahead]),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let got = answer(&seen, now);
+    assert!(line_n(&got, 3).starts_with("attic-1 is here, heard 0 s ago: "));
+    assert!(line_n(&got, 4) == "  1  free for 0 s");
+}
+
+fn what_is_empty_is_left_out() {
+    let now = present();
+    let mut log = Log::new();
+    let mut said = Now {
+        program: "x\u{7f}y".to_string(),
+        processors: 1,
+        memory: 1,
+        still: String::new(),
+        daemons: vec![at("a\nb", "", ""), at("c", "d", ""), at("e", "", "f")],
+    };
+    log.take_in(now.saturating_sub(9), &said);
+    said.daemons[0] = free("");
+    said.daemons[1] = at("c", "", "");
+    log.take_in(now.saturating_sub(7), &said);
+    let packet = packet_of("attic-1", now.saturating_sub(5), now.saturating_sub(10), false, &log);
+    let seen = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![packet]),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let mut expected = String::new();
+    expected.push_str("1 of 1 machines are here, 2 of their 3 daemons are at work. Board read: 5 s ago.\n");
+    expected.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    expected.push_str("\n");
+    expected.push_str("attic-1 is here, heard 5 s ago: x y, 1 processors, 1 MB\n");
+    expected.push_str("  1  free for 7 s\n");
+    expected.push_str("  2  c (for 7 s; begun 9 s ago)\n");
+    expected.push_str("  3  e, f (for 9 s; begun 9 s ago)\n");
+    expected.push_str("\n");
+    expected.push_str("What happened last, newest first:\n");
+    expected.push_str("  2026-12-23T12:19:53Z  attic-1  daemon 2 is at c\n");
+    expected.push_str("  2026-12-23T12:19:53Z  attic-1  daemon 1 is free\n");
+    expected.push_str("  2026-12-23T12:19:51Z  attic-1  x y, 3 daemons\n");
+    assert!(answer(&seen, now) == expected);
+}
+
+fn the_newest_twenty() {
+    let now = present();
+    let mut first = Log::new();
+    let mut second = Log::new();
+    for k in 1..16u64 {
+        let when = now.saturating_sub(100u64.saturating_sub(k));
+        let note = format!("no {k}");
+        first.add(when, Change::Note(note.clone()));
+        second.add(when, Change::Note(note));
+    }
+    let seen = Seen {
+        me: "a".to_string(),
+        known: known_of(vec![
+            packet_of("a", now.saturating_sub(5), now.saturating_sub(10), false, &first),
+            packet_of("b", now.saturating_sub(5), now.saturating_sub(10), false, &second),
+        ]),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let got = answer(&seen, now);
+    let tail = event_tail(&got);
+    let mut expected = String::new();
+    for k in (6..16u64).rev() {
+        let date = match k {
+            15 => "12:18:35",
+            14 => "12:18:34",
+            13 => "12:18:33",
+            12 => "12:18:32",
+            11 => "12:18:31",
+            10 => "12:18:30",
+            9 => "12:18:29",
+            8 => "12:18:28",
+            7 => "12:18:27",
+            _ => "12:18:26",
+        };
+        expected.push_str(&format!("  2026-12-23T{date}Z  b  stands still: no {k}\n"));
+        expected.push_str(&format!("  2026-12-23T{date}Z  a  stands still: no {k}\n"));
+    }
+    assert!(tail == expected);
+    let lines = tail.split('\n').count().saturating_sub(1);
+    assert!(lines == 20);
+    assert!(line_n(&got, 0).starts_with("2 of 2 machines are here"));
+}
+
+fn a_time_far_ahead() {
+    let now = present();
+    let far: u64 = 18446744073709551615;
+    let mut log = Log::new();
+    log.add(far, Change::Note("x".to_string()));
+    assert!(log.state().left);
+    assert!(log.state().still == "x");
+    let packet = packet_of("attic-1", now, now, true, &log);
+    let seen = Seen {
+        me: "attic-1".to_string(),
+        known: known_of(vec![packet]),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let mut expected = String::new();
+    expected.push_str("0 of 1 machines are here, 0 of their 0 daemons are at work. Board read: 5 s ago.\n");
+    expected.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    expected.push_str("\n");
+    expected.push_str("attic-1 left at 2026-12-23T12:20:00Z, 0 s ago: stands by without a program, 0 processors, 0 MB\n");
+    expected.push_str("  stands still: x\n");
+    expected.push_str("\n");
+    expected.push_str("What happened last, newest first:\n");
+    expected.push_str("  9999-12-31T23:59:59Z  attic-1  stands still: x\n");
+    assert!(answer(&seen, now) == expected);
+}
+
+fn everybody_is_past() {
+    let now = present();
+    let empty = Log::new();
+    let seen = Seen {
+        me: "c".to_string(),
+        known: known_of(vec![
+            packet_of("a", now.saturating_sub(800000), now.saturating_sub(800000), false, &empty),
+            packet_of("b", now.saturating_sub(800000), now.saturating_sub(800000), false, &empty),
+            packet_of("c", now.saturating_sub(5), now.saturating_sub(5), true, &empty),
+        ]),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let mut expected = String::new();
+    expected.push_str("0 of 1 machines are here, 0 of their 0 daemons are at work. Board read: 5 s ago.\n");
+    expected.push_str("c says so at 2026-12-23T12:20:00Z.\n");
+    expected.push_str("\n");
+    expected.push_str("c left at 2026-12-23T12:19:55Z, 5 s ago: stands by without a program, 0 processors, 0 MB\n");
+    expected.push_str("\n");
+    expected.push_str("No sign for more than a week: a, b\n");
+    expected.push_str("\n");
+    expected.push_str("What happened last, newest first:\n");
+    assert!(answer(&seen, now) == expected);
+}
+
+fn nobody_is_known() {
+    let now = present();
+    let fresh = Seen {
+        me: "attic-1".to_string(),
+        known: Known::new(),
+        read: now.saturating_sub(5),
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let mut expected = String::new();
+    expected.push_str("0 of 0 machines are here, 0 of their 0 daemons are at work. Board read: 5 s ago.\n");
+    expected.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    expected.push_str("\n");
+    expected.push_str("What happened last, newest first:\n");
+    assert!(answer(&fresh, now) == expected);
+    let never = Seen {
+        me: "attic-1".to_string(),
+        known: Known::new(),
+        read: 0,
+        unread: Vec::new(),
+        trouble: Vec::new(),
+    };
+    let mut old = String::new();
+    old.push_str("! The board hasn't been read since this program began. What is said of the others is what was known before.\n");
+    old.push_str("0 of 0 machines are here, 0 of their 0 daemons are at work. Board read: never.\n");
+    old.push_str("attic-1 says so at 2026-12-23T12:20:00Z.\n");
+    old.push_str("\n");
+    old.push_str("What happened last, newest first:\n");
+    assert!(answer(&never, now) == old);
+}

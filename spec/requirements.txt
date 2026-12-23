@@ -197,3 +197,20 @@ text: `value` of a text of the home gives git's forty hex digits for a commit wi
   deleted finds no place.
 tests: t_git::two_machines_share_a_board, t_git::a_board_that_isnt_there, t_git::everybody_can_read_it,
   t_git::a_board_that_asks_for_a_login, t_git::a_board_that_tells_the_time
+[REQ_ANSWER_PARTS]
+title: The parts of an answer
+text: The warnings come first, each on its own line beginning with `! `: if `read` is 0, the warning that the board hasn't been read since this program began and what is said of the others is what was known before; otherwise, if the board is cut off, the warning that the board was read last that long ago and what is said of the others is what was known then. Then one line for each text of `trouble`, with tabs, carriage returns and line feeds turned into blanks. The next line counts how many machines are here, how many there are apart from those past a week, how many daemons of the ones here are at work and how many they have in all, and then how long ago the board was read, or `never`. The line after says who answers and at what time. Then come the machines in the order of `known`, each with an empty line before it, but those past a week are left out and named on a line after them. The names of `unread` are on a line of their own. Each of those two lines and the empty line before it is left out when there are no names. The last part, with the line `What happened last, newest first:`, is always there after an empty line.
+tests: t_answer::the_whole_answer, t_answer::an_answer_without_the_board, t_answer::an_old_look_is_told,
+  t_answer::everybody_is_past, t_answer::nobody_is_known
+[REQ_ANSWER_MACHINE]
+title: One machine in the answer
+text: The first line of a machine tells by its voice: it is here and heard that long ago; it is silent since its time, that long ago, and says what it was last at; or it left at its time, that long ago. If its log can't be read, `: what it is at can't be read: ` and the error follow and that is all of that machine; it still counts among the machines and, if it is here, among those that are here, but has no daemons that count. Otherwise `: ` follows the program, or `stands by without a program`, then the processors and the megabytes. A non-empty `still` gives a line `stands still: ...`. Each daemon gets a line with its number from 1: at work it says its work, its title after `, ` if that is not empty and its step after `: ` if that is not empty, then `(for ...; begun ... ago)`; free it says `free for ...` and its ending after `, after ` if that is not empty. For a machine that is here the times are counted until the answer's time, and for a silent machine until its own time.
+tests: t_answer::the_whole_answer, t_answer::what_is_empty_is_left_out
+[REQ_ANSWER_LAST]
+title: What happened last in the answer
+text: The last part lists the newest 20 transactions of all logs read for the machines, newest first: the greater time comes first, for the same time the name later in the order of names comes first, and in one log the later of two transactions with the same time comes first. A line has the time, the name and the event: `enter` says the program, or `stands by without a program`, and the number of daemons; `is` says `daemon N is at WORK` with `: STEP` if the step is not empty, or `daemon N is free` with `, after ENDING` if the ending is not empty; `note` says `stands still: TEXT`, or `goes on` if the text is empty; `leave` says `leaves`. DEL in a program becomes a blank.
+tests: t_answer::the_whole_answer, t_answer::the_newest_twenty, t_answer::what_is_empty_is_left_out
+[REQ_ANSWER_TIMES]
+title: Times and lengths in the answer
+text: A length is told in whole units and never rounded up: `59 s` below a minute, `59 min` below an hour, `23 h 59 min` below a day, and `2 d 2 h` above. What lies ahead is `0 s`. A time above 253402300799 is written as `9999-12-31T23:59:59Z`.
+tests: t_answer::how_long_something_is, t_answer::a_time_far_ahead

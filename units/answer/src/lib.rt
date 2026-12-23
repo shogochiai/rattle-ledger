@@ -1,0 +1,332 @@
+//! What this program says of all machines, as plain text for a person and for a program that reads as a person does.
+//! It reads no file, no clock and no board: it is given what is known and the time.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use board::{Known, Packet, Voice, clock, is_cut_off, is_past, voice};
+use dates::write;
+use machine::{Change, Daemon, Doing, Log, State};
+use texts::read_log;
+
+pub struct Seen {
+    pub me: String,
+    pub known: Known,
+    pub read: u64,
+    pub unread: Vec<String>,
+    pub trouble: Vec<String>,
+}
+
+fn last_second() -> u64 {
+    253402300799
+}
+
+fn clean_char(c: char) -> char {
+    if c.is_control() {
+        ' '
+    } else {
+        c
+    }
+}
+
+fn clean(text: &str) -> String {
+    text.chars().map(clean_char).collect()
+}
+
+fn time_text(at: u64) -> String {
+    write(at.min(last_second())).unwrap_or_default()
+}
+
+fn how_long(seconds: u64) -> String {
+    if seconds < 60 {
+        format!("{seconds} s")
+    } else if seconds < 3600 {
+        format!("{} min", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{} h {} min", seconds / 3600, (seconds % 3600) / 60)
+    } else {
+        format!("{} d {} h", seconds / 86400, (seconds % 86400) / 3600)
+    }
+}
+
+fn appended(text: &str, before: &str, part: &str) -> String {
+    if part.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}{before}{part}")
+    }
+}
+
+fn look_age(read: u64, now: u64) -> String {
+    if read == 0 {
+        "never".to_string()
+    } else {
+        format!("{} ago", how_long(now.saturating_sub(read)))
+    }
+}
+
+fn look_warning(read: u64, now: u64) -> Option<String> {
+    if read == 0 {
+        Some(
+            "! The board hasn't been read since this program began. What is said of the others is what was known before."
+                .to_string(),
+        )
+    } else if is_cut_off(read, now) {
+        Some(format!(
+            "! The board was read last {} ago. What is said of the others is what was known then.",
+            how_long(now.saturating_sub(read))
+        ))
+    } else {
+        None
+    }
+}
+
+fn work_label(work: &str, step: &str, title: &str) -> String {
+    let with_title = appended(work, ", ", title);
+    appended(&with_title, ": ", step)
+}
+
+fn daemon_line(number: usize, daemon: &Daemon, end: u64) -> String {
+    let since = how_long(end.saturating_sub(daemon.since));
+    match &daemon.doing {
+        Doing::Free { ended } => {
+            let label = format!("free for {since}");
+            format!("  {number}  {}", appended(&label, ", after ", ended))
+        }
+        Doing::At { work, step, title } => {
+            let begun = how_long(end.saturating_sub(daemon.began));
+            format!("  {number}  {} (for {since}; begun {begun} ago)", work_label(work, step, title))
+        }
+    }
+}
+
+fn state_summary(state: &State) -> String {
+    let program = if state.program.is_empty() {
+        "stands by without a program".to_string()
+    } else {
+        state.program.clone()
+    };
+    format!("{program}, {} processors, {} MB", state.processors, state.memory)
+}
+
+fn machine_heading(name: &str, packet: &Packet, heard: Voice, now: u64) -> String {
+    let age = how_long(now.saturating_sub(packet.at));
+    match heard {
+        Voice::Here => format!("{name} is here, heard {age} ago"),
+        Voice::Silent => format!(
+            "{name} is silent since {}, {age} ago. When it was heard last",
+            time_text(packet.at)
+        ),
+        Voice::Left => format!("{name} left at {}, {age} ago", time_text(packet.at)),
+    }
+}
+
+fn end_time(heard: Voice, packet_at: u64, now: u64) -> u64 {
+    if heard == Voice::Here {
+        now
+    } else {
+        packet_at
+    }
+}
+
+fn push_daemons(lines: &mut Vec<String>, daemons: &[Daemon], end: u64) {
+    for (i, daemon) in daemons.iter().enumerate() {
+        lines.push(daemon_line(i.saturating_add(1), daemon, end));
+    }
+}
+
+fn state_lines(heading: &str, log: &Log, heard: Voice, packet_at: u64, now: u64) -> Vec<String> {
+    let state = log.state();
+    let mut lines = Vec::new();
+    lines.push(format!("{heading}: {}", state_summary(&state)));
+    if !state.still.is_empty() {
+        lines.push(format!("  stands still: {}", state.still));
+    }
+    push_daemons(&mut lines, &state.daemons, end_time(heard, packet_at, now));
+    lines
+}
+
+fn machine_lines(name: &str, packet: &Packet, heard: Voice, parsed: &Result<Log, String>, now: u64) -> Vec<String> {
+    let heading = machine_heading(name, packet, heard, now);
+    match parsed {
+        Err(reason) => vec![format!("{heading}: what it is at can't be read: {reason}")],
+        Ok(log) => state_lines(&heading, log, heard, packet.at, now),
+    }
+}
+
+fn transaction_label(change: &Change) -> String {
+    match change {
+        Change::Enter(now) => {
+            let program = if now.program.is_empty() {
+                "stands by without a program"
+            } else {
+                now.program.as_str()
+            };
+            format!("{program}, {} daemons", now.daemons.len())
+        }
+        Change::Is(place, doing) => {
+            let number = place.saturating_add(1);
+            match doing {
+                Doing::At { work, step, .. } => {
+                    let label = format!("daemon {number} is at {work}");
+                    appended(&label, ": ", step)
+                }
+                Doing::Free { ended } => {
+                    let label = format!("daemon {number} is free");
+                    appended(&label, ", after ", ended)
+                }
+            }
+        }
+        Change::Note(still) => {
+            if still.is_empty() {
+                "goes on".to_string()
+            } else {
+                format!("stands still: {still}")
+            }
+        }
+        Change::Leave => "leaves".to_string(),
+    }
+}
+
+fn entry_line(at: u64, name: &str, label: &str) -> String {
+    format!("  {}  {name}  {label}", time_text(at))
+}
+
+fn past_names(known: &Known, common: u64) -> Vec<String> {
+    let mut past = Vec::new();
+    for (name, packet) in known {
+        if is_past(packet, common) {
+            past.push(name.clone());
+        }
+    }
+    past
+}
+
+fn is_working(doing: &Doing) -> bool {
+    match doing {
+        Doing::At { .. } => true,
+        Doing::Free { .. } => false,
+    }
+}
+
+fn add_daemons(tally: &mut (usize, usize, usize, usize), parsed: &Result<Log, String>) {
+    if let Ok(log) = parsed {
+        let state = log.state();
+        tally.3 = tally.3.saturating_add(state.daemons.len());
+        let busy = state.daemons.iter().filter(|daemon| is_working(&daemon.doing)).count();
+        tally.2 = tally.2.saturating_add(busy);
+    }
+}
+
+fn count_one(tally: &mut (usize, usize, usize, usize), heard: Voice, parsed: &Result<Log, String>) {
+    tally.1 = tally.1.saturating_add(1);
+    if heard == Voice::Here {
+        tally.0 = tally.0.saturating_add(1);
+        add_daemons(tally, parsed);
+    }
+}
+
+fn tally(known: &Known, common: u64) -> (usize, usize, usize, usize) {
+    let mut counts = (0usize, 0usize, 0usize, 0usize);
+    for (name, packet) in known {
+        if !is_past(packet, common) {
+            let heard = voice(packet, common);
+            let parsed = read_log(&packet.line);
+            count_one(&mut counts, heard, &parsed);
+        }
+    }
+    counts
+}
+
+fn machine_blocks(known: &Known, common: u64, now: u64) -> Vec<Vec<String>> {
+    let mut blocks = Vec::new();
+    for (name, packet) in known {
+        if !is_past(packet, common) {
+            let heard = voice(packet, common);
+            let parsed = read_log(&packet.line);
+            blocks.push(machine_lines(name, packet, heard, &parsed, now));
+        }
+    }
+    blocks
+}
+
+fn collect_events(name: &str, parsed: &Result<Log, String>, events: &mut Vec<(u64, String, usize, String)>) {
+    if let Ok(log) = parsed {
+        for (i, entry) in log.rest.iter().enumerate() {
+            events.push((entry.at, name.to_string(), i, transaction_label(&entry.change)));
+        }
+    }
+}
+
+fn last_events(known: &Known, common: u64) -> Vec<String> {
+    let mut events: Vec<(u64, String, usize, String)> = Vec::new();
+    for (name, packet) in known {
+        if !is_past(packet, common) {
+            let parsed = read_log(&packet.line);
+            collect_events(name, &parsed, &mut events);
+        }
+    }
+    events.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(b.2.cmp(&a.2)));
+    events.truncate(20);
+    events.iter().map(|item| entry_line(item.0, &item.1, &item.3)).collect()
+}
+
+fn trouble_lines(trouble: &[String]) -> Vec<String> {
+    trouble.iter().map(|text| format!("! {text}")).collect()
+}
+
+fn block_lines(blocks: &[Vec<String>]) -> Vec<String> {
+    let mut lines = Vec::new();
+    for block in blocks {
+        lines.push(String::new());
+        lines.extend(block.iter().cloned());
+    }
+    lines
+}
+
+fn named_part(prefix: &str, names: &[String]) -> Vec<String> {
+    if names.is_empty() {
+        Vec::new()
+    } else {
+        vec![String::new(), format!("{prefix}: {}", names.join(", "))]
+    }
+}
+
+fn last_part(event_lines: Vec<String>) -> Vec<String> {
+    let mut lines = Vec::new();
+    lines.push(String::new());
+    lines.push("What happened last, newest first:".to_string());
+    lines.extend(event_lines);
+    lines
+}
+
+fn finish(lines: Vec<String>) -> String {
+    lines.iter().fold(String::new(), |mut out, line| {
+        out.push_str(&clean(line));
+        out.push('\n');
+        out
+    })
+}
+
+pub fn answer(seen: &Seen, now: u64) -> String {
+    let common = clock(&seen.known, now);
+    let past = past_names(&seen.known, common);
+    let counts = tally(&seen.known, common);
+    let blocks = machine_blocks(&seen.known, common, now);
+    let event_lines = last_events(&seen.known, common);
+    let mut lines: Vec<String> = look_warning(seen.read, now).into_iter().collect();
+    lines.extend(trouble_lines(&seen.trouble));
+    lines.push(format!(
+        "{} of {} machines are here, {} of their {} daemons are at work. Board read: {}.",
+        counts.0,
+        counts.1,
+        counts.2,
+        counts.3,
+        look_age(seen.read, now)
+    ));
+    lines.push(format!("{} says so at {}.", seen.me, time_text(now)));
+    lines.extend(block_lines(&blocks));
+    lines.extend(named_part("No sign for more than a week", &past));
+    lines.extend(named_part("These places of the board can't be read", &seen.unread));
+    lines.extend(last_part(event_lines));
+    finish(lines)
+}
