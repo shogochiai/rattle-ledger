@@ -21,3 +21,6 @@ with short proofs. Three units are that model in Rattle, and their theorems have
 They read no file, no clock and no board, so every program can use them. Every function is proved to give what its contract
 says, every path is taken by a test, and every requirement in `spec/requirements.txt` has tests that show it. The
 repository is kept by luci.rt, which measures all this before it accepts a change. `docs/rules.md` has the rules.
+
+The program `ledger` does what the model says, with files, git and a page. `docs/formats.md` says what it reads and
+writes, and `docs/running.md` how it is run on a machine.

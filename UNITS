@@ -1,4 +1,5 @@
 # KIND NAME [DEPENDENCY...], below the units that it needs. See docs/rules.md.
+from rattle-std 2bbe57c6f6b1b8c277abdab7102b54e1f1aa68a5b536a2f4fca13281f1dbd4ae process base64 dates json shake mldsa
 lib machine
 lib board
 lib claim board
