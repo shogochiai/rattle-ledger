@@ -1,0 +1,222 @@
+//! The folder in which this program keeps what belongs to its machine alone. It reads and writes files, and knows
+//! nothing of the board.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use base64::encode_url;
+use mldsa::Private;
+use machine::{Now, State};
+use texts::{Own, Settings};
+use std::array::from_fn;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::mem::drop;
+use std::os::unix::fs::OpenOptionsExt;
+use std::time::UNIX_EPOCH;
+
+fn path_of(home: &str, name: &str) -> String {
+    format!("{home}/{name}")
+}
+
+/// Takes the home for this process, for as long as the file is kept.
+pub fn lock(home: &str) -> Result<File, String> {
+    let folder = match File::open(home) {
+        Ok(file) => file,
+        Err(error) => return Err(format!("{home}: {error}")),
+    };
+    match folder.try_lock() {
+        Ok(()) => Ok(folder),
+        Err(_) => {
+            drop(folder);
+            Err(format!("another process works with {home}"))
+        }
+    }
+}
+
+/// The bytes of a file of the home, or None if it isn't there.
+pub fn read(home: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
+    let path = path_of(home, name);
+    match fs::read(&path) {
+        Ok(bytes) => Ok(Some(bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{path}: {error}")),
+    }
+}
+
+/// The text of a file of the home, or None if it isn't there. Bytes that aren't UTF-8 become U+FFFD.
+fn read_text(home: &str, name: &str) -> Result<Option<String>, String> {
+    match read(home, name)? {
+        Some(bytes) => Ok(Some(String::from_utf8_lossy(&bytes).to_string())),
+        None => Ok(None),
+    }
+}
+
+/// Puts these bytes into a file of the home.
+pub fn replace(home: &str, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let path = path_of(home, name);
+    let new_path = format!("{path}.new");
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&new_path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })
+        .and_then(|_| fs::rename(&new_path, &path))
+        .map_err(|error| format!("{path}: {error}"))?;
+    File::open(home)
+        .and_then(|folder| folder.sync_all())
+        .map_err(|error| format!("{home}: {error}"))
+}
+
+/// 32 bytes that nobody can guess.
+pub fn random() -> [u8; 32] {
+    let mut file = File::open("/dev/urandom").expect("the random file can't be opened");
+    let mut bytes = [0u8; 32];
+    file.read_exact(&mut bytes).expect("the random bytes can't be read");
+    bytes
+}
+
+fn hostname() -> String {
+    let bytes = fs::read("/proc/sys/kernel/hostname").unwrap_or_default();
+    String::from_utf8_lossy(&bytes).trim().to_string()
+}
+
+/// What a person has set.
+pub fn settings(home: &str) -> Result<Settings, String> {
+    let maybe = read_text(home, "settings.json")?;
+    let source = maybe.unwrap_or("{}".to_string());
+    let mut found = texts::read_settings(&source).map_err(|error| format!("settings.json: {error}"))?;
+    if found.label.is_empty() {
+        found.label = hostname();
+    }
+    Ok(found)
+}
+
+/// Makes another key and keeps it.
+pub fn new_key(home: &str) -> Result<Private, String> {
+    let bytes = random();
+    replace(home, "key", &bytes).and_then(|_| Ok(Private::new(&bytes)))
+}
+
+/// The key of this machine.
+pub fn key(home: &str) -> Result<Private, String> {
+    let found = read(home, "key")?;
+    match &found {
+        Some(bytes) if bytes.len() == 32 => {
+            let seed: [u8; 32] = from_fn(|index| bytes.get(index).copied().unwrap_or(0));
+            Ok(Private::new(&seed))
+        }
+        _ => new_key(home),
+    }
+}
+
+fn empty_own() -> Own {
+    Own { name: String::new(), mine: Vec::new(), log: machine::Log::new() }
+}
+
+/// What the last start left of itself.
+pub fn own(home: &str) -> Result<Own, String> {
+    let maybe = read_text(home, "own.json")?;
+    maybe.map_or_else(
+        || Ok(empty_own()),
+        |text| Ok(texts::read_own(&text).unwrap_or_else(|_| empty_own())),
+    )
+}
+
+/// The key of the page, or an empty text.
+pub fn page_key(home: &str) -> Result<String, String> {
+    match read_text(home, "page-key")? {
+        Some(text) => Ok(text.trim().to_string()),
+        None => Ok(String::new()),
+    }
+}
+
+/// Makes a page key if there is none.
+pub fn make_page_key(home: &str) -> Result<(), String> {
+    let existing = page_key(home)?;
+    if !existing.is_empty() {
+        return Ok(());
+    }
+    let text = format!("{}\n", encode_url(&random()));
+    replace(home, "page-key", text.as_bytes())
+}
+
+/// The memory of a machine, from the text of /proc/meminfo.
+pub fn megabytes(text: &str) -> u64 {
+    let line = text.lines().find(|line| line.starts_with("MemTotal:"));
+    match line {
+        Some(found) => {
+            let rest = found.strip_prefix("MemTotal:").unwrap_or("");
+            let number = rest.trim_start().split_whitespace().next().unwrap_or("");
+            number.parse::<u64>().unwrap_or(0) / 1024
+        }
+        None => 0,
+    }
+}
+
+fn processors() -> u64 {
+    std::thread::available_parallelism().map(|count| count.get() as u64).unwrap_or(0)
+}
+
+fn machine_memory() -> u64 {
+    let bytes = fs::read("/proc/meminfo").unwrap_or_default();
+    let text = String::from_utf8_lossy(&bytes);
+    megabytes(&text)
+}
+
+/// The processors and the megabytes of this machine.
+pub fn size() -> (u64, u64) {
+    (processors(), machine_memory())
+}
+
+fn written_at(home: &str, wall: u64) -> u64 {
+    fs::metadata(path_of(home, "now"))
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_secs())
+        .unwrap_or(wall)
+}
+
+fn empty_now() -> Now {
+    Now { program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new() }
+}
+
+fn unavailable(state: &State, reason: &str) -> Now {
+    let daemons = state.daemons.iter().map(|daemon| daemon.doing.clone()).collect();
+    Now {
+        program: state.program.clone(),
+        processors: 0,
+        memory: 0,
+        still: format!("the file of its program can't be read: {reason}"),
+        daemons,
+    }
+}
+
+/// What there is to say of this machine now.
+pub fn said(home: &str, state: &State, wall: u64) -> Now {
+    let found = read(home, "now");
+    match &found {
+        Ok(Some(bytes)) => {
+            let text = String::from_utf8_lossy(bytes.as_slice());
+            let parsed = texts::read_now(&text);
+            match &parsed {
+                Ok(now) => {
+                    let mut answer = now.clone();
+                    if wall > written_at(home, wall).saturating_add(180) {
+                        answer.still = "its program gives no answer".to_string();
+                    }
+                    answer
+                }
+                Err(reason) => unavailable(state, reason),
+            }
+        }
+        Ok(None) => empty_now(),
+        Err(reason) => unavailable(state, reason),
+    }
+}

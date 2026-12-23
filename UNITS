@@ -6,6 +6,7 @@ lib claim board
 lib page shake
 lib texts json machine
 lib answer dates machine board texts
+lib home base64 mldsa machine texts
 test t_machine machine
 test t_board board
 test t_claim board claim
@@ -14,3 +15,4 @@ test t_texts json machine texts
 lib git process dates
 test t_git process git
 test t_answer machine board texts answer
+test t_home base64 mldsa machine texts home

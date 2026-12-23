@@ -31,3 +31,5 @@ The unit `page` serves one page of plain text at a port of its own machine, for 
 The unit `git` is the board: a git repository that machines share, and this machine's copy of it.
 
 The unit `answer` turns what is known of all machines and the time into the one plain text that a person, or a program that reads as a person does, reads.
+
+The unit `home` reads and writes the files of one machine's folder: its lock, settings, keys, own record, page key, size and what its program says now.
