@@ -1,0 +1,35 @@
+-- What the library says of a slice, for a list that is changed at one place.
+mod Lists where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use drop_next
+from Rattle.machine.specs.Machine use Change, Daemon, Doing, fresh, is_same, renewed, turn, turned, turns
+from RattleGenerated.Prelude use List, None, Some, [], cond, length, refl, ℕ, ◌++◌, ◌+◌, ◌≡◌, ◌≤◌, ◌∷◌
+from native.List use drop, drop_of_length-le, get_elem?, set
+from std.Path use ap, ◌∙◌
+
+pub turn_there : (n at : ℕ) (doing : Doing) (old : Daemon) (all : List Daemon) → get_elem? all n ≡ Some old
+    → turn n at doing all ≡ set all n (turned at doing old)
+turn_there n at doing old [] is = absurd (grind_qf is)
+turn_there zero at doing old (one ∷ rest) is = grind_qf is
+turn_there (suc n) at doing old (one ∷ rest) is = grind_qf (turn_there n at doing old rest is)
+
+pub turn_nowhere : (n at : ℕ) (doing : Doing) (all : List Daemon) → length all ≤ n → turn n at doing all ≡ all
+turn_nowhere n at doing [] is = refl
+turn_nowhere zero at doing (one ∷ rest) is = absurd (grind_qf is)
+turn_nowhere (suc n) at doing (one ∷ rest) is = grind_qf (turn_nowhere n at doing rest omega)
+
+pub turns_next : (i : ℕ) (olds : List Daemon) (news : List Doing) (old : Daemon) (new : Doing) → get_elem? olds i ≡ Some old
+    → get_elem? news i ≡ Some new
+    → turns i (drop i olds) (drop i news)
+      ≡ cond (is_same old.doing new) [] [ Change.Is i new ] ++ turns (i + 1) (drop (i + 1) olds) (drop (i + 1) news)
+turns_next i olds news old new is_old is_new = grind_qf (drop_next olds i is_old, drop_next news i is_new)
+
+pub renewed_next : (at i : ℕ) (olds : List Daemon) (news : List Doing) (old : Daemon) (new : Doing) → get_elem? olds i ≡ Some old
+    → get_elem? news i ≡ Some new
+    → renewed at (drop i olds) (drop i news) ≡ turned at new old ∷ renewed at (drop (i + 1) olds) (drop (i + 1) news)
+renewed_next at i olds news old new is_old is_new = grind_qf (drop_next olds i is_old, drop_next news i is_new)
+
+pub renewed_beyond : (at i : ℕ) (olds : List Daemon) (news : List Doing) (new : Doing) → length olds ≤ i → get_elem? news i ≡ Some new
+    → renewed at (drop i olds) (drop i news) ≡ fresh at new ∷ renewed at (drop (i + 1) olds) (drop (i + 1) news)
+renewed_beyond at i olds news new beyond is_new = grind_qf (drop_next news i is_new, drop_of_length-le olds {i = i} beyond, drop_of_length-le olds {i = i + 1} omega)

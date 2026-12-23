@@ -1,0 +1,145 @@
+-- Who has a work, and what nobody else can do to it.
+mod Claims where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.board.specs.Board use Among, Packet, Text, an_outage_stops_the_clock, clock, find, packets, the_clock_is_not_ahead
+from Rattle.core.specs.Traits.Cmp use text_eq
+pub from Rattle.claim.types use Claim, Stands
+pub from Rattle.std.specs.Collections.BTree use entries, seen
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, ltb, max, refl, true, ℕ,
+  ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from std.List use append_assoc
+from std.Path use ap, sym, ◌∙◌
+
+-- The last sign of the holder: its newest packet, or the claim itself.
+abbrev pub sign : Claim → Option Packet → ℕ
+sign c None = c.at
+sign c (Some p) = max p.at c.at
+
+abbrev pub stands : Option Claim → (me : Text) → (known : List (Text × Packet)) → (clock : ℕ) → Stands
+stands None me known clock = Stands.Free
+stands (Some c) me known clock = cond (text_eq c.name me) Stands.Mine
+  (cond (ltb 3600 (clock - sign c (find c.name known))) Stands.Free Stands.Theirs)
+
+free_is_late : (c : Claim) (me : Text) (known : List (Text × Packet)) (clock : ℕ) → stands (Some c) me known clock ≡ Stands.Free
+    → sign c (find c.name known) + 3600 < clock
+free_is_late c me known clock e = go (text_eq c.name me) refl
+  where
+    go : (b : Bool) → text_eq c.name me ≡ b → sign c (find c.name known) + 3600 < clock
+    go true t = absurd (grind_qf (t, e))
+    go false t = grind_qf (t, e)
+
+-- Whoever gave a sign within the last hour keeps what it has, whatever the others say of the time.
+pub a_living_holder_keeps_it : (c : Claim) (me : Text) (known : List (Text × Packet)) (now : ℕ) → now ≤ sign c (find c.name known) + 3600
+    → stands (Some c) me known (clock now (packets known)) ≢ Stands.Free
+a_living_holder_keeps_it c me known now h e =
+    omega (h, free_is_late c me known (clock now (packets known)) e, the_clock_is_not_ahead now (packets known))
+
+-- And while the board takes nothing, and for 90 seconds after it, nobody loses what it had when that began.
+pub an_outage_takes_no_claim : (stop end now : ℕ) (c : Claim) (me : Text) (known : List (Text × Packet))
+    → ((p : Packet) → Among p (packets known) → (p.sure ≤ stop) ⊎ ((end ≤ p.sure) × (p.sure + 90 ≤ now))) → now < end + 90
+    → stop ≤ sign c (find c.name known) + 3600 → stands (Some c) me known (clock now (packets known)) ≢ Stands.Free
+an_outage_takes_no_claim stop end now c me known each early h e =
+    omega (h, free_is_late c me known (clock now (packets known)) e, an_outage_stops_the_clock stop end now (packets known) each early)
+
+-- And whoever gives no sign for an hour by the common clock holds up nobody any longer.
+pub a_silent_holder_lets_go : (c : Claim) (me : Text) (known : List (Text × Packet)) (clock : ℕ) → text_eq c.name me ≡ false
+    → sign c (find c.name known) + 3600 < clock → stands (Some c) me known clock ≡ Stands.Free
+a_silent_holder_lets_go c me known clock n h = grind_qf (n, h)
+
+-- ---- A work and its claim on the board
+
+pub record Work : Type 0 where
+  -- The value of the claim's place. Each push makes a new one, and none is there twice.
+  pub claim : Option ℕ
+  -- What was written about the work, the newest first.
+  pub lines : List ℕ
+  -- No value from this one on was ever used.
+  pub fresh : ℕ
+
+pub data Move : Type 0 where
+  -- To claim it, having seen this there: nothing, or the claim of a holder that is silent.
+  Take : (seen : Option ℕ) → Move
+  -- To write about it as the holder of this claim. The claim is written anew in the same push.
+  Write : (own line : ℕ) → Move
+  -- To give it back.
+  Back : (own : ℕ) → Move
+  -- A person takes the claim off.
+  Ends : Move
+
+abbrev pub is_same : Option ℕ → Option ℕ → Bool
+is_same None None = true
+is_same (Some a) (Some b) = eqb a b
+is_same None (Some _) = false
+is_same (Some _) None = false
+
+-- The board looks at nothing but the old value.
+abbrev pub is_taken : Work → Move → Bool
+is_taken w (Take seen) = is_same w.claim seen
+is_taken w (Write own line) = is_same w.claim (Some own)
+is_taken w (Back own) = is_same w.claim (Some own)
+is_taken w Ends = true
+
+abbrev pub moved : Work → Move → Work
+moved w (Take seen) = record w { claim = Some w.fresh; fresh = suc w.fresh }
+moved w (Write own line) = record { claim = Some w.fresh; lines = line ∷ w.lines; fresh = suc w.fresh }
+moved w (Back own) = record w { claim = None }
+moved w Ends = record w { claim = None }
+
+abbrev pub step : Work → Move → Work
+step w m = cond (is_taken w m) (moved w m) w
+
+abbrev pub steps : Work → List Move → Work
+steps w [] = w
+steps w (m ∷ rest) = steps (step w m) rest
+
+-- Whatever is written about the work comes from the one whose claim stands at that moment.
+pub only_the_holder_writes : (w : Work) (m : Move) → (step w m).lines ≢ w.lines → (own line : ℕ) × (m ≡ Write own line) × (w.claim ≡ Some own)
+only_the_holder_writes w (Take seen) n = absurd (grind_qf n)
+only_the_holder_writes w (Write own line) n = (own, line, refl, grind_qf n)
+only_the_holder_writes w (Back own) n = absurd (grind_qf n)
+only_the_holder_writes w Ends n = absurd (n refl)
+
+-- A claim that has gone never comes back.
+abbrev Past : ℕ → Work → Type 0
+Past own w = (own < w.fresh) × (w.claim ≢ Some own)
+
+stays_past : (own : ℕ) (w : Work) (m : Move) → Past own w → Past own (step w m)
+stays_past own w (Take seen) (h, n) = (grind_qf h, grind_qf (h, n))
+stays_past own w (Write mine line) (h, n) = (grind_qf h, grind_qf (h, n))
+stays_past own w (Back mine) (h, n) = (grind_qf h, grind_qf (h, n))
+stays_past own w Ends (h, n) = (h, λ e. grind_qf e)
+
+-- Whoever has lost its claim writes nothing about the work any more, whatever happens and however late its push comes.
+pub a_former_holder_is_refused : (own : ℕ) (w : Work) (all : List Move) (line : ℕ) → own < w.fresh → w.claim ≢ Some own
+    → (step (steps w all) (Write own line) ≡ steps w all) × (step (steps w all) (Back own) ≡ steps w all)
+a_former_holder_is_refused own w [] line h n = (grind_qf n, grind_qf n)
+a_former_holder_is_refused own w (m ∷ rest) line h n =
+    let (i, k) = stays_past own w m (h, n) in a_former_holder_is_refused own (step w m) rest line i k
+
+-- What was written stays, from hand to hand.
+pub the_work_only_grows : (w : Work) (all : List Move) → (more : List ℕ) × ((steps w all).lines ≡ more ++ w.lines)
+the_work_only_grows w [] = ([], refl)
+the_work_only_grows w (m ∷ rest) = go (one w m) (the_work_only_grows (step w m) rest)
+  where
+    one : (w : Work) (m : Move) → (more : List ℕ) × ((step w m).lines ≡ more ++ w.lines)
+    one w (Take seen) = ([], grind_qf)
+    one w (Write own line) = by (is_same w.claim (Some own)) refl
+      where
+        by : (b : Bool) → is_same w.claim (Some own) ≡ b → (more : List ℕ) × ((step w (Write own line)).lines ≡ more ++ w.lines)
+        by true e = (line ∷ [], grind_qf e)
+        by false e = ([], grind_qf e)
+    one w (Back own) = ([], grind_qf)
+    one w Ends = ([], refl)
+    go : (more : List ℕ) × ((step w m).lines ≡ more ++ w.lines) → (more : List ℕ) × ((steps (step w m) rest).lines ≡ more ++ (step w m).lines)
+        → (more : List ℕ) × ((steps (step w m) rest).lines ≡ more ++ w.lines)
+    go (a, e) (b, f) = (b ++ a, f ∙ ap (λ l. b ++ l) e ∙ sym (append_assoc b a w.lines))
+
+-- Whoever saw a place, tries to claim it, and is refused: since that look the board took a push of somebody else there. So nobody runs in
+-- vain without another one getting on.
+pub a_refusal_has_a_winner : (w : Work) (all : List Move) → is_taken (steps w all) (Take w.claim) ≡ false → (steps w all).claim ≢ w.claim
+a_refusal_has_a_winner w all e same = grind_qf (e, itself (steps w all).claim, same)
+  where
+    itself : (c : Option ℕ) → is_same c c ≡ true
+    itself None = refl
+    itself (Some a) = grind_qf

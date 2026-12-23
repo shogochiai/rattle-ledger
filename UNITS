@@ -1,0 +1,7 @@
+# KIND NAME [DEPENDENCY...], below the units that it needs. See docs/rules.md.
+lib machine
+lib board
+lib claim board
+test t_machine machine
+test t_board board
+test t_claim board claim

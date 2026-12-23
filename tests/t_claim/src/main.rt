@@ -1,0 +1,44 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+use board::{Known, Packet, take_in};
+use claim::{Claim, Stands, stands};
+
+fn main() {
+    a_work_without_a_claim_is_free();
+    the_own_claim_is_mine();
+    a_living_holder_keeps_its_claim();
+    a_silent_holder_lets_go();
+}
+
+fn known(at: u64) -> Known {
+    let mut known = Known::new();
+    take_in(&mut known, Packet { name: "b".to_string(), at, sure: 0, left: false, line: String::new() });
+    known
+}
+
+fn of(name: &str, at: u64) -> Claim {
+    Claim { name: name.to_string(), at }
+}
+
+fn a_work_without_a_claim_is_free() {
+    assert!(stands(None, "a", &known(1000), 1000) == Stands::Free);
+}
+
+fn the_own_claim_is_mine() {
+    let own = of("a", 1000);
+    let told = [stands(Some(&own), "a", &known(1000), 1000), stands(Some(&own), "a", &known(1000), 9000)].to_vec();
+    assert!(told == vec![Stands::Mine, Stands::Mine]);
+    assert!(told[1].clone() == Stands::Mine);
+}
+
+fn a_living_holder_keeps_its_claim() {
+    assert!(stands(Some(&of("b", 1000)), "a", &known(5000), 8600) == Stands::Theirs);
+    assert!(stands(Some(&of("b", 5000)), "a", &known(1000), 8600) == Stands::Theirs);
+    assert!(stands(Some(&of("c", 5000)), "a", &known(1000), 8600) == Stands::Theirs);
+}
+
+fn a_silent_holder_lets_go() {
+    assert!(stands(Some(&of("b", 1000)), "a", &known(5000), 8601) == Stands::Free);
+    assert!(stands(Some(&of("b", 5000)), "a", &known(1000), 8601) == Stands::Free);
+    assert!(stands(Some(&of("c", 5000)), "a", &known(1000), 8601) == Stands::Free);
+}

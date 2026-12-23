@@ -1,0 +1,25 @@
+-- What a map says once one packet was put into it.
+mod Maps where
+
+from Rattle.board.specs.Board use Packet, Text, after, find, newest, same_name
+from Rattle.core.specs.Lemmas.Traits.Cmp use text_total
+from Rattle.core.specs.Traits.Cmp use text_cmp, text_eq
+from Rattle.std.specs.Collections.BTree use Ascends, altered
+from Rattle.std.specs.Lemmas.Ordered use lookup-inserted
+from RattleGenerated.Prelude use Bool, List, Some, cond, false, refl, true, ◌≡◌
+from std.Path use ap, ◌∙◌
+
+pub inserted : (old new : List (Text × Packet)) (key name : Text) (it : Packet) → Ascends text_cmp old
+    → new ≡ altered (text_cmp key) (Some (key, it)) (Some it) old → key ≡ it.name → newest (find it.name old) it ≡ it
+    → find name new ≡ after name (find name old) it
+inserted old new key name it ascends is same won =
+    go (text_eq name it.name) refl (ap (find name) here ∙ lookup-inserted text_total it.name it name old ascends)
+  where
+    here : new ≡ altered (text_cmp it.name) (Some (it.name, it)) (Some it) old
+    here = is ∙ ap (λ k. altered (text_cmp k) (Some (k, it)) (Some it) old) same
+    go : (b : Bool) → text_eq name it.name ≡ b → find name new ≡ cond (text_eq name it.name) (Some it) (find name old)
+        → find name new ≡ after name (find name old) it
+    go true e found =
+        let own : newest (find name old) it ≡ it = ap (λ n. newest (find n old) it) (same_name name it.name e) ∙ won in
+        grind_qf (e, found, own)
+    go false e found = grind_qf (e, found)

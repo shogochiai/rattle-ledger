@@ -1,0 +1,38 @@
+//! Claims: which machine does a work that several could do. A claim is one place on the board, so at most one machine has it. To claim is
+//! to write there, and the board takes that only if nothing has changed since the look: so no vote is needed. Whoever writes about the
+//! work names the claim that it holds and puts a new one there in the same push, or takes it off: so whoever has lost the claim can't
+//! write about the work any more, however late a push of theirs comes.
+#![targets("x86_64-linux")]
+#![total]
+use board::Known;
+
+#[derive(Drop)]
+pub struct Claim {
+    /// The machine that has the work.
+    pub name: String,
+    /// When the claim was written. Each claim of a machine has a greater time than the ones before it, so no claim is there twice.
+    pub at: u64,
+}
+
+/// What a claim means for one machine.
+#[derive(Copy, Clone, PartialEq)]
+pub enum Stands {
+    /// There is none, or there has been no sign of its holder for an hour by the common clock.
+    Free,
+    Mine,
+    Theirs,
+}
+
+pub fn stands(claim: Option<&Claim>, me: &str, known: &Known, clock: u64) -> Stands
+    ensures { result ≡ specs.stands (specs.seen claim) me.now (specs.entries known.now) clock }
+{
+    let Some(claim) = claim else { return Stands::Free };
+    if claim.name == me {
+        return Stands::Mine;
+    }
+    let sign = match known.get(&claim.name) {
+        Some(it) => it.at.max(claim.at),
+        None => claim.at,
+    };
+    if clock.saturating_sub(sign) > 3600 { Stands::Free } else { Stands::Theirs }
+}

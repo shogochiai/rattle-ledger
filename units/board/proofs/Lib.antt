@@ -1,0 +1,21 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+pub mod Maps
+
+from Rattle.board.crate.needs use take_in-returns-goal
+from Rattle.board.crate.proofs.Maps use inserted
+from Rattle.board.specs.Board use entries, find, newest
+from Rattle.core.specs.Lemmas.Auto use with_exact_clones, with_lists
+from RattleGenerated.Prelude use inl, inr, ◌≡◌
+from std.List use append-nil, append_assoc
+
+pub ruleset default_tactic = (with_lists, with_exact_clones, append_assoc, append-nil)
+
+pub take_in-returns {𝓁} : take_in-returns-goal {𝓁}
+take_in-returns known name =
+    let key : known.clone.result ≡ known.args.it.name = grind (with_exact_clones, known.clone.ensures.value) in
+    let won : newest (find known.args.it.name (entries known.args.known.old)) known.args.it ≡ known.args.it = elim known.not-in-Some.branch [
+        inl way ↦ grind (known.get.ensures.value, way.in-None.is)
+      | inr way ↦ grind (known.get.ensures.value, way.in-Some.is, way.is_newer.ensures.value, way.if-not-is_newer.is) ] in
+    let ((valid, _), is) = known.insert.ensures.value.1 in
+    inserted (entries known.args.known.old) (entries known.args.known.new) known.clone.result name known.args.it valid.ascends is key won

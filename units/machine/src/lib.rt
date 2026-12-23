@@ -1,0 +1,220 @@
+//! What a machine is at. Nobody ever sets that: it is the fold of the machine's transactions, and those are made of the
+//! differences between what it is at and what its daemons' program says now.
+//! Nothing here reads a file or a clock. `specs/` says what each function gives, and what follows from it.
+#![targets("x86_64-linux")]
+#![total]
+
+/// What a daemon is at, as its program says.
+#[derive(Clone, Drop)]
+pub enum Doing {
+    /// It is at this step of this work. The title is what a person calls the work.
+    At { work: String, step: String, title: String },
+    /// It is free. `ended` says how its last work ended, or is empty.
+    Free { ended: String },
+}
+
+/// What there is to say of the whole machine now. There is no time in it.
+#[derive(Clone, Drop)]
+pub struct Now {
+    pub program: String,
+    pub processors: u64,
+    /// In megabytes.
+    pub memory: u64,
+    /// Why the whole machine stands still, or empty.
+    pub still: String,
+    pub daemons: Vec<Doing>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Daemon {
+    pub doing: Doing,
+    /// Since when it is at this step, or free.
+    pub since: u64,
+    /// Since when it is at this work, or free.
+    pub began: u64,
+}
+
+#[derive(Clone, Drop)]
+pub struct State {
+    pub program: String,
+    pub processors: u64,
+    pub memory: u64,
+    pub still: String,
+    pub daemons: Vec<Daemon>,
+    /// It has gone for good, and its daemons with it.
+    pub left: bool,
+}
+
+#[derive(Drop)]
+pub enum Change {
+    /// The machine is there, with this program and as many daemons, or it is there again.
+    Enter(Now),
+    /// This daemon is at something else. The first one has the number 0.
+    Is(usize, Doing),
+    /// The whole machine stands still for this reason, or goes on if it is empty.
+    Note(String),
+    Leave,
+}
+
+/// A transaction: what has changed, and when.
+#[derive(Drop)]
+pub struct Entry {
+    pub at: u64,
+    pub change: Change,
+}
+
+/// The transactions of one machine: the newest 20 as they are, and all older ones folded into `base`.
+#[derive(Drop)]
+pub struct Log {
+    pub base: State,
+    pub rest: Vec<Entry>,
+}
+
+fn is_same(one: &Doing, other: &Doing) -> bool
+    ensures { result ≡ specs.is_same one.now other.now }
+{
+    match (one, other) {
+        (Doing::At { work: a, step: b, title: c }, Doing::At { work: d, step: e, title: f }) => a == d && b == e && c == f,
+        (Doing::Free { ended: a }, Doing::Free { ended: b }) => a == b,
+        (Doing::At { .. }, Doing::Free { .. }) | (Doing::Free { .. }, Doing::At { .. }) => false,
+    }
+}
+
+impl Daemon {
+    /// From now on it is at this. Whoever goes on with the same work keeps when that began, and whoever is still at the same step, or still
+    /// free, keeps since when.
+    fn turn(&mut self, at: u64, doing: &Doing)
+        ensures { self.new ≡ specs.turned at doing.now self.old }
+    {
+        match (&self.doing, doing) {
+            (Doing::At { work: a, step: b, .. }, Doing::At { work: c, step: d, .. }) if a == c => {
+                if b != d {
+                    self.since = at;
+                }
+            }
+            (Doing::Free { .. }, Doing::Free { .. }) => {}
+            (Doing::At { .. }, _) | (Doing::Free { .. }, Doing::At { .. }) => {
+                self.since = at;
+                self.began = at;
+            }
+        }
+        self.doing = doing.clone();
+    }
+}
+
+fn renewed(olds: &[Daemon], at: u64, news: &[Doing]) -> Vec<Daemon>
+    ensures { result ≡ specs.renewed at olds.now news.now }
+{
+    let mut all = Vec::new();
+    for i in 0..news.len() {
+        let mut it = Daemon { doing: news[i].clone(), since: at, began: at };
+        if let Some(old) = olds.get(i) {
+            it = old.clone();
+            it.turn(at, &news[i]);
+        }
+        all.push(it);
+    }
+    all
+}
+
+impl State {
+    /// What the machine is at once this has happened at this time.
+    pub fn apply(&mut self, at: u64, change: &Change)
+        ensures { self.new ≡ specs.apply self.old at change.now }
+    {
+        match change {
+            Change::Enter(now) => {
+                self.program = now.program.clone();
+                self.processors = now.processors;
+                self.memory = now.memory;
+                self.still = now.still.clone();
+                self.daemons = renewed(&self.daemons, at, &now.daemons);
+                self.left = false;
+            }
+            Change::Is(daemon, doing) => {
+                if let Some(it) = self.daemons.get_mut(*daemon) {
+                    it.turn(at, doing);
+                }
+            }
+            Change::Note(still) => self.still = still.clone(),
+            Change::Leave => {
+                self.daemons = Vec::new();
+                self.left = true;
+            }
+        }
+    }
+}
+
+fn is_same_machine(x: &State, now: &Now) -> bool
+    ensures { result ≡ specs.is_same_machine x.now now.now }
+{
+    !x.left && x.program == now.program && x.processors == now.processors && x.memory == now.memory
+        && x.daemons.len() == now.daemons.len()
+}
+
+/// What has to be told so that a machine that is at `x` is at what there is to say now. If nothing is new it is empty.
+pub fn diff(x: &State, now: &Now) -> Vec<Change>
+    ensures { result ≡ specs.diff x.now now.now }
+{
+    let mut told = Vec::new();
+    if !is_same_machine(x, now) {
+        told.push(Change::Enter(now.clone()));
+        return told;
+    }
+    for i in 0..now.daemons.len() {
+        if !is_same(&x.daemons[i].doing, &now.daemons[i]) {
+            told.push(Change::Is(i, now.daemons[i].clone()));
+        }
+    }
+    if x.still != now.still {
+        told.push(Change::Note(now.still.clone()));
+    }
+    told
+}
+
+impl Log {
+    /// Nothing was told yet: that is as if the machine had left.
+    pub fn new() -> Log
+        ensures { result ≡ specs.empty }
+    {
+        let base = State {
+            program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new(), left: true,
+        };
+        Log { base, rest: Vec::new() }
+    }
+
+    /// What the machine is at: the fold of all its transactions.
+    pub fn state(&self) -> State
+        ensures { result ≡ specs.state self.now }
+    {
+        let mut state = self.base.clone();
+        for it in &self.rest {
+            state.apply(it.at, &it.change);
+        }
+        state
+    }
+
+    /// One transaction more. The oldest one is folded if there are too many.
+    pub fn add(&mut self, at: u64, change: Change)
+        ensures { self.new ≡ specs.add self.old (record { at = at; change = change }) }
+    {
+        self.rest.push(Entry { at, change });
+        if self.rest.len() > 20 {
+            let oldest = self.rest.remove(0);
+            self.base.apply(oldest.at, &oldest.change);
+        }
+    }
+
+    /// Takes in what there is to say now, and says whether anything was new.
+    pub fn take_in(&mut self, at: u64, now: &Now) -> bool
+        ensures { self.new ≡ specs.take_in self.old at now.now }
+        ensures news { result ≡ specs.is_news self.old now.now }
+    {
+        let told = diff(&self.state(), now);
+        let is_news = !told.is_empty();
+        for change in told {
+            self.add(at, change);
+        }
+        is_news
+    }
+}

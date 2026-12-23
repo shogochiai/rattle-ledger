@@ -1,0 +1,187 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+use board::{
+    Beat, Known, Packet, Voice, clock, is_cut_off, is_past, is_twin, keep, next, seems_silent, signed, take_in, voice,
+};
+
+fn main() {
+    the_newest_of_each_name_counts();
+    the_order_doesnt_matter();
+    the_common_clock_is_the_newest_sure_time();
+    a_machine_is_here_or_silent_or_gone();
+    somebody_seems_to_be_silent();
+    a_packet_says_two_times();
+    news_is_written_soon();
+    without_news_it_is_written_each_five_minutes();
+    it_reads_each_minute();
+    a_clock_that_goes_back_stops_nothing();
+    an_old_look_is_told();
+    a_twin_is_seen();
+    ten_values_are_kept();
+}
+
+fn packet(name: &str, at: u64, sure: u64, line: &str) -> Packet {
+    Packet { name: name.to_string(), at, sure, left: false, line: line.to_string() }
+}
+
+/// `NAME AT LINE` of each packet that is known.
+fn told(known: &Known) -> Vec<String> {
+    let mut all = Vec::new();
+    for (name, it) in known {
+        assert!(*name == it.name);
+        all.push(format!("{name} {} {}", it.at, it.line));
+    }
+    all
+}
+
+fn after(packets: &[&Packet]) -> Known {
+    let mut known = Known::new();
+    for it in packets {
+        take_in(&mut known, (*it).clone());
+    }
+    known
+}
+
+fn the_newest_of_each_name_counts() {
+    let mut known = Known::new();
+    take_in(&mut known, packet("b", 100, 0, "one"));
+    assert!(told(&known) == vec!["b 100 one"]);
+    take_in(&mut known, packet("a", 50, 0, "two"));
+    assert!(told(&known) == vec!["a 50 two", "b 100 one"]);
+    take_in(&mut known, packet("b", 101, 0, "a later one"));
+    assert!(told(&known) == vec!["a 50 two", "b 101 a later one"]);
+    take_in(&mut known, packet("b", 100, 0, "one"));
+    assert!(told(&known) == vec!["a 50 two", "b 101 a later one"]);
+    take_in(&mut known, packet("b", 101, 0, "Z"));
+    assert!(told(&known) == vec!["a 50 two", "b 101 a later one"]);
+    take_in(&mut known, packet("b", 101, 0, "z"));
+    assert!(told(&known) == vec!["a 50 two", "b 101 z"]);
+}
+
+fn the_order_doesnt_matter() {
+    let one = packet("a", 100, 0, "one");
+    let two = packet("a", 200, 100, "two");
+    let three = packet("a", 200, 100, "three");
+    let other = packet("b", 150, 0, "other");
+    let is = vec!["a 200 two", "b 150 other"];
+    assert!(told(&after(&[&one, &two, &three, &other])) == is);
+    assert!(told(&after(&[&other, &three, &two, &one])) == is);
+    assert!(told(&after(&[&two, &other, &one, &three])) == is);
+    assert!(told(&after(&[&two, &two, &one, &other, &three, &one, &two])) == is);
+}
+
+fn the_common_clock_is_the_newest_sure_time() {
+    assert!(clock(&Known::new(), 1000) == 0);
+    let known = after(&[&packet("a", 700, 600, ""), &packet("b", 800, 650, ""), &packet("c", 900, 10, "")]);
+    assert!(clock(&known, 1000) == 650);
+    assert!(clock(&known, 650) == 650);
+    assert!(clock(&known, 649) == 600);
+    let nonsense = after(&[&packet("a", 700, 600, ""), &packet("b", 9000, 5000, "")]);
+    assert!(clock(&nonsense, 1000) == 600);
+    let other = after(&[&packet("a", 9000, 5000, ""), &packet("b", 700, 600, "")]);
+    assert!(clock(&other, 1000) == 600);
+}
+
+fn a_machine_is_here_or_silent_or_gone() {
+    let mut it = packet("a", 1000, 0, "");
+    let told = [voice(&it, 0), voice(&it, 1900), voice(&it, 1901)].to_vec();
+    assert!(told == vec![Voice::Here, Voice::Here, Voice::Silent]);
+    assert!(told[2].clone() == Voice::Silent);
+    assert!(!is_past(&it, 0));
+    assert!(!is_past(&it, 605800));
+    assert!(is_past(&it, 605801));
+    it.left = true;
+    assert!(voice(&it, 1000) == Voice::Left);
+    assert!(voice(&it, 1901) == Voice::Left);
+}
+
+fn somebody_seems_to_be_silent() {
+    assert!(!seems_silent(&Known::new(), 5000));
+    for (one, other) in [("a", "b"), ("b", "a")] {
+        let known = after(&[&packet(one, 1000, 700, ""), &packet(other, 2000, 1700, "")]);
+        assert!(!seems_silent(&known, 1900));
+        assert!(seems_silent(&known, 1901));
+        let sure = after(&[&packet(one, 1000, 700, ""), &packet(other, 2100, 1901, "")]);
+        assert!(!seems_silent(&sure, 2200));
+    }
+    let mut gone = packet("a", 1000, 700, "");
+    gone.left = true;
+    assert!(!seems_silent(&after(&[&gone, &packet("b", 2000, 1700, "")]), 2200));
+}
+
+fn a_packet_says_two_times() {
+    assert!(signed(0, 0, 1000) == (1000, 0));
+    assert!(signed(1000, 0, 1089) == (1089, 0));
+    assert!(signed(1000, 0, 1090) == (1090, 1000));
+    assert!(signed(1090, 1000, 1390) == (1390, 1090));
+    assert!(signed(1390, 1090, 1390) == (1391, 1090));
+    assert!(signed(1390, 1090, 200) == (1391, 1090));
+}
+
+fn news_is_written_soon() {
+    assert!(next(1089, 1000, 1000, 1089, true) == Beat::Rest);
+    assert!(next(1090, 1000, 1000, 1089, true) == Beat::Push);
+    assert!(next(1149, 1000, 1090, 1149, true) == Beat::Rest);
+    assert!(next(1150, 1000, 1090, 1149, true) == Beat::Push);
+    assert!(next(1000, 0, 0, 0, true) == Beat::Push);
+}
+
+fn without_news_it_is_written_each_five_minutes() {
+    assert!(next(1299, 1000, 1000, 1299, false) == Beat::Rest);
+    assert!(next(1300, 1000, 1000, 1299, false) == Beat::Push);
+    assert!(next(1359, 1000, 1300, 1359, false) == Beat::Rest);
+    assert!(next(1360, 1000, 1300, 1359, false) == Beat::Push);
+}
+
+fn it_reads_each_minute() {
+    let told = [next(1059, 1000, 1000, 1000, false), next(1060, 1000, 1000, 1000, false)].to_vec();
+    assert!(told == vec![Beat::Rest, Beat::Read]);
+    assert!(told[1].clone() == Beat::Read);
+    assert!(next(1060, 1000, 1000, 1000, true) == Beat::Read);
+    assert!(next(1310, 1000, 1290, 1250, false) == Beat::Read);
+}
+
+fn a_clock_that_goes_back_stops_nothing() {
+    assert!(next(1000, 9000, 9000, 9000, true) == Beat::Push);
+    assert!(next(1000, 9000, 990, 9000, true) == Beat::Read);
+    assert!(next(1000, 9000, 9000, 9000, false) == Beat::Push);
+}
+
+fn an_old_look_is_told() {
+    assert!(!is_cut_off(1000, 900));
+    assert!(!is_cut_off(1000, 1300));
+    assert!(is_cut_off(1000, 1301));
+}
+
+fn texts(all: &[&str]) -> Vec<String> {
+    let mut list = Vec::new();
+    for it in all {
+        list.push(it.to_string());
+    }
+    list
+}
+
+fn a_twin_is_seen() {
+    let mine = texts(&["c", "b", "a"]);
+    assert!(!is_twin("c", &mine));
+    assert!(!is_twin("a", &mine));
+    assert!(is_twin("d", &mine));
+    assert!(!is_twin("", &mine));
+    assert!(is_twin("a", &[]));
+    assert!(!is_twin("", &[]));
+}
+
+fn ten_values_are_kept() {
+    let mut mine = Vec::new();
+    for i in 0..10 {
+        keep(&mut mine, &format!("{i}"));
+    }
+    assert!(mine == texts(&["9", "8", "7", "6", "5", "4", "3", "2", "1", "0"]));
+    keep(&mut mine, "10");
+    assert!(mine == texts(&["10", "9", "8", "7", "6", "5", "4", "3", "2", "1"]));
+    keep(&mut mine, "4");
+    let last = texts(&["4", "10", "9", "8", "7", "6", "5", "3", "2", "1"]);
+    assert!(mine == last);
+    keep(&mut mine, "4");
+    assert!(mine == last);
+}

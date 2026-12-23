@@ -1,0 +1,279 @@
+-- What a machine is at, as the fold of its transactions.
+mod Machine where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Auto use with_lists
+from Rattle.core.specs.Traits.Cmp use text_eq
+pub from Rattle.machine.types use Change, Daemon, Doing, Entry, Log, Now, State
+from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, length, ltb, not, refl, true, ℕ,
+  ◌&&◌, ◌++◌, ◌+◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+from native.List use lengths
+from std.List use append-nil, append_assoc, map
+from std.Path use ap, subst, sym, ◌∙◌
+
+-- A text is the list of its bytes.
+abbrev pub Text : Type 0
+Text = List ℕ
+
+abbrev pub is_same : (one other : Doing) → Bool
+is_same (Doing.At a b c) (Doing.At d e f) = text_eq a d && (text_eq b e && text_eq c f)
+is_same (Doing.Free a) (Doing.Free b) = text_eq a b
+is_same (Doing.At _ _ _) (Doing.Free _) = false
+is_same (Doing.Free _) (Doing.At _ _ _) = false
+
+abbrev pub is_same_work : (one other : Doing) → Bool
+is_same_work (Doing.At a _ _) (Doing.At b _ _) = text_eq a b
+is_same_work (Doing.Free _) (Doing.Free _) = true
+is_same_work (Doing.At _ _ _) (Doing.Free _) = false
+is_same_work (Doing.Free _) (Doing.At _ _ _) = false
+
+abbrev pub is_same_step : (one other : Doing) → Bool
+is_same_step (Doing.At a b _) (Doing.At c d _) = text_eq a c && text_eq b d
+is_same_step (Doing.Free _) (Doing.Free _) = true
+is_same_step (Doing.At _ _ _) (Doing.Free _) = false
+is_same_step (Doing.Free _) (Doing.At _ _ _) = false
+
+abbrev pub fresh : ℕ → Doing → Daemon
+fresh at doing = record { doing = doing; since = at; began = at }
+
+-- What is told of a daemon that was `old`: whoever goes on with the same work keeps when that began, and whoever is still at the same step,
+-- or still free, keeps since when.
+abbrev pub turned : ℕ → Doing → Daemon → Daemon
+turned at doing old = record { doing = doing; since = cond (is_same_step old.doing doing) old.since at;
+  began = cond (is_same_work old.doing doing) old.began at }
+
+-- The n-th daemon is at something else.
+abbrev pub turn : ℕ → (at : ℕ) → Doing → List Daemon → List Daemon
+turn _ _ _ [] = []
+turn zero at doing (one ∷ rest) = turned at doing one ∷ rest
+turn (suc n) at doing (one ∷ rest) = one ∷ turn n at doing rest
+
+abbrev pub renewed : (at : ℕ) → List Daemon → List Doing → List Daemon
+renewed at _ [] = []
+renewed at [] (new ∷ news) = fresh at new ∷ renewed at [] news
+renewed at (old ∷ olds) (new ∷ news) = turned at new old ∷ renewed at olds news
+
+abbrev pub apply : State → (at : ℕ) → Change → State
+apply x at (Change.Enter now) = record { program = now.program; processors = now.processors; memory = now.memory; still = now.still;
+  daemons = renewed at x.daemons now.daemons; left = false }
+apply x at (Change.Is daemon doing) = record x { daemons = turn daemon at doing x.daemons }
+apply x at (Change.Note still) = record x { still = still }
+apply x at Change.Leave = record x { daemons = []; left = true }
+
+-- What there is to say of a machine that is at `x`: all but the times.
+abbrev pub said : State → Now
+said x = record { program = x.program; processors = x.processors; memory = x.memory; still = x.still; daemons = map (λ d. d.doing) x.daemons }
+
+abbrev pub is_same_machine : State → Now → Bool
+is_same_machine x now = not x.left && (text_eq x.program now.program && (eqb x.processors now.processors && (eqb x.memory now.memory
+    && eqb (length x.daemons) (length now.daemons))))
+
+abbrev pub turns : (from : ℕ) → List Daemon → List Doing → List Change
+turns from [] _ = []
+turns from (_ ∷ _) [] = []
+turns from (old ∷ olds) (new ∷ news) = cond (is_same old.doing new) [] [ Change.Is from new ] ++ turns (suc from) olds news
+
+abbrev pub notes : (old new : Text) → List Change
+notes old new = cond (text_eq old new) [] [ Change.Note new ]
+
+abbrev pub diff : State → Now → List Change
+diff x now = cond (is_same_machine x now) (turns 0 x.daemons now.daemons ++ notes x.still now.still) [ Change.Enter now ]
+
+-- ---- The log
+
+-- Nothing was told yet.
+abbrev pub empty : Log
+empty = record { base = record { program = []; processors = 0; memory = 0; still = []; daemons = []; left = true }; rest = [] }
+
+abbrev pub fold : State → List Entry → State
+fold x [] = x
+fold x (e ∷ rest) = fold (apply x e.at e.change) rest
+
+abbrev pub state : Log → State
+state l = fold l.base l.rest
+
+-- Once there are more than 20, the oldest one goes into the base.
+abbrev pub shortened : State → List Entry → Log
+shortened base [] = record { base = base; rest = [] }
+shortened base (e ∷ rest) = cond (ltb 20 (length (e ∷ rest))) (record { base = apply base e.at e.change; rest = rest }) (record { base = base; rest = e ∷ rest })
+
+abbrev pub add : Log → Entry → Log
+add l e = shortened l.base (l.rest ++ [ e ])
+
+abbrev pub add_all : Log → (at : ℕ) → List Change → Log
+add_all l at [] = l
+add_all l at (change ∷ rest) = add_all (add l (record { at = at; change = change })) at rest
+
+abbrev pub take_in : Log → (at : ℕ) → Now → Log
+take_in l at now = add_all l at (diff (state l) now)
+
+abbrev pub is_news : Log → Now → Bool
+is_news l now = not (eqb (length (diff (state l) now)) 0)
+
+-- ---- Nothing is lost by folding
+
+in_two_parts : (x : State) (a b : List Entry) → fold x (a ++ b) ≡ fold (fold x a) b
+in_two_parts x [] b = refl
+in_two_parts x (e ∷ a) b = in_two_parts (apply x e.at e.change) a b
+
+pub nothing_is_lost_by_folding : (base : State) (all : List Entry) → state (shortened base all) ≡ fold base all
+nothing_is_lost_by_folding base [] = refl
+nothing_is_lost_by_folding base (e ∷ rest) = grind_qf
+
+pub one_more : (l : Log) (e : Entry) → state (add l e) ≡ apply (state l) e.at e.change
+one_more l e = nothing_is_lost_by_folding l.base (l.rest ++ [ e ]) ∙ in_two_parts l.base l.rest [ e ]
+
+abbrev pub IsShort : Log → Type 0
+IsShort l = length l.rest ≤ 20
+
+pub it_stays_short : (l : Log) (e : Entry) → IsShort l → IsShort (add l e)
+it_stays_short l e short = go (l.rest ++ [ e ]) (grind (lengths, short))
+  where
+    go : (all : List Entry) → length all ≤ 21 → length (shortened l.base all).rest ≤ 20
+    go [] h = omega
+    go (one ∷ rest) h = grind_qf h
+
+-- ---- The differences are exact
+
+same_text : (one other : Text) → text_eq one other ≡ true → one ≡ other
+same_text one other e = grind (with_lists, e)
+
+text_itself : (one : Text) → text_eq one one ≡ true
+text_itself one = grind with_lists
+
+same_is_equal : (one other : Doing) → is_same one other ≡ true → one ≡ other
+same_is_equal (Doing.At a b c) (Doing.At d e f) s = grind (with_lists, s)
+same_is_equal (Doing.Free a) (Doing.Free b) s = grind (with_lists, s)
+same_is_equal (Doing.At a b c) (Doing.Free d) s = absurd (grind_qf s)
+same_is_equal (Doing.Free d) (Doing.At a b c) s = absurd (grind_qf s)
+
+same_as_itself : (one : Doing) → is_same one one ≡ true
+same_as_itself (Doing.At a b c) = grind_qf (text_itself a, text_itself b, text_itself c)
+same_as_itself (Doing.Free a) = text_itself a
+
+abbrev pub stamped : (at : ℕ) → List Change → List Entry
+stamped at [] = []
+stamped at (change ∷ rest) = record { at = at; change = change } ∷ stamped at rest
+
+abbrev after_turns : (at from : ℕ) → List Daemon → List Doing → List Daemon → List Daemon
+after_turns at from [] _ all = all
+after_turns at from (_ ∷ _) [] all = all
+after_turns at from (old ∷ olds) (new ∷ news) all = after_turns at (suc from) olds news (cond (is_same old.doing new) all (turn from at new all))
+
+turns_turn : (x : State) (at from : ℕ) (olds : List Daemon) (news : List Doing)
+    → fold x (stamped at (turns from olds news)) ≡ record x { daemons = after_turns at from olds news x.daemons }
+turns_turn x at from [] news = refl
+turns_turn x at from (old ∷ olds) [] = refl
+turns_turn x at from (old ∷ olds) (new ∷ news) = go (is_same old.doing new) refl (λ y. turns_turn y at (suc from) olds news)
+  where
+    go : (b : Bool) → is_same old.doing new ≡ b
+        → ((y : State) → fold y (stamped at (turns (suc from) olds news)) ≡ record y { daemons = after_turns at (suc from) olds news y.daemons })
+        → fold x (stamped at (turns from (old ∷ olds) (new ∷ news))) ≡ record x { daemons = after_turns at from (old ∷ olds) (new ∷ news) x.daemons }
+    go true e later = grind_qf (e, later x)
+    go false e later = grind_qf (e, later (apply x at (Change.Is from new)))
+
+the_first_stays : (at from : ℕ) (olds : List Daemon) (news : List Doing) (one : Daemon) (all : List Daemon)
+    → after_turns at (suc from) olds news (one ∷ all) ≡ one ∷ after_turns at from olds news all
+the_first_stays at from [] news one all = refl
+the_first_stays at from (old ∷ olds) [] one all = refl
+the_first_stays at from (old ∷ olds) (new ∷ news) one all =
+    go (is_same old.doing new) refl (λ rest. the_first_stays at (suc from) olds news one rest)
+  where
+    go : (b : Bool) → is_same old.doing new ≡ b
+        → ((rest : List Daemon) → after_turns at (suc (suc from)) olds news (one ∷ rest) ≡ one ∷ after_turns at (suc from) olds news rest)
+        → after_turns at (suc from) (old ∷ olds) (new ∷ news) (one ∷ all) ≡ one ∷ after_turns at from (old ∷ olds) (new ∷ news) all
+    go true e later = grind_qf (e, later all)
+    go false e later = grind_qf (e, later (turn from at new all))
+
+same_stays : (at : ℕ) (old : Daemon) (new : Doing) → is_same old.doing new ≡ true → turned at new old ≡ old
+same_stays at old new e = subst (λ d. turned at d old ≡ old) (same_is_equal old.doing new e) (itself old.doing refl)
+  where
+    itself : (doing : Doing) → old.doing ≡ doing → turned at old.doing old ≡ old
+    itself (Doing.At a b c) is = grind_qf (is, text_itself a, text_itself b)
+    itself (Doing.Free a) is = grind_qf is
+
+turns_renew : (at : ℕ) (olds : List Daemon) (news : List Doing) → length olds ≡ length news → after_turns at 0 olds news olds ≡ renewed at olds news
+turns_renew at [] [] same = refl
+turns_renew at [] (new ∷ news) same = absurd (grind_qf same)
+turns_renew at (old ∷ olds) [] same = absurd (grind_qf same)
+turns_renew at (old ∷ olds) (new ∷ news) same =
+    go (is_same old.doing new) refl (turns_renew at olds news omega) (λ one. the_first_stays at 0 olds news one olds)
+  where
+    go : (b : Bool) → is_same old.doing new ≡ b → after_turns at 0 olds news olds ≡ renewed at olds news
+        → ((one : Daemon) → after_turns at 1 olds news (one ∷ olds) ≡ one ∷ after_turns at 0 olds news olds)
+        → after_turns at 0 (old ∷ olds) (new ∷ news) (old ∷ olds) ≡ renewed at (old ∷ olds) (new ∷ news)
+    go true e later first = grind_qf (e, later, first old, same_stays at old new e)
+    go false e later first = grind_qf (e, later, first (turned at new old))
+
+renewed_do_so : (at : ℕ) (olds : List Daemon) (news : List Doing) → map (λ d. d.doing) (renewed at olds news) ≡ news
+renewed_do_so at _ [] = refl
+renewed_do_so at [] (new ∷ news) = ap (λ rest. new ∷ rest) (renewed_do_so at [] news)
+renewed_do_so at (old ∷ olds) (new ∷ news) = ap (λ rest. new ∷ rest) (renewed_do_so at olds news)
+
+stamped_in_two : (at : ℕ) (a b : List Change) → stamped at (a ++ b) ≡ stamped at a ++ stamped at b
+stamped_in_two at [] b = refl
+stamped_in_two at (c ∷ a) b = ap (λ rest. record { at = at; change = c } ∷ rest) (stamped_in_two at a b)
+
+same_machine_is : (x : State) (now : Now) → is_same_machine x now ≡ true
+    → (x.left ≡ false) × (x.program ≡ now.program) × (x.processors ≡ now.processors) × (x.memory ≡ now.memory) × (length x.daemons ≡ length now.daemons)
+same_machine_is x now e = (grind_qf e, same_text x.program now.program (grind_qf e), grind_qf e, grind_qf e, grind_qf e)
+
+-- The differences do exactly what it would do to tell everything again.
+pub the_differences_are_exact : (x : State) (at : ℕ) (now : Now) → fold x (stamped at (diff x now)) ≡ apply x at (Change.Enter now)
+the_differences_are_exact x at now = go (is_same_machine x now) refl
+  where
+    noted : (daemons : List Daemon) (b : Bool) → text_eq x.still now.still ≡ b
+        → fold (record x { daemons = daemons }) (stamped at (notes x.still now.still)) ≡ record x { still = now.still; daemons = daemons }
+    noted daemons true e = grind_qf (e, same_text x.still now.still e)
+    noted daemons false e = grind_qf e
+    go : (b : Bool) → is_same_machine x now ≡ b → fold x (stamped at (diff x now)) ≡ apply x at (Change.Enter now)
+    go false e =
+        let told : diff x now ≡ [ Change.Enter now ] = grind_qf e in
+        ap (λ all. fold x (stamped at all)) told
+    go true e =
+        let told : diff x now ≡ turns 0 x.daemons now.daemons ++ notes x.still now.still = grind_qf e in
+        let (here, program, processors, memory, count) = same_machine_is x now e in
+        ap (λ all. fold x (stamped at all)) told
+        ∙ ap (fold x) (stamped_in_two at (turns 0 x.daemons now.daemons) (notes x.still now.still))
+        ∙ in_two_parts x (stamped at (turns 0 x.daemons now.daemons)) (stamped at (notes x.still now.still))
+        ∙ ap (λ y. fold y (stamped at (notes x.still now.still)))
+            (turns_turn x at 0 x.daemons now.daemons ∙ ap (λ all. record x { daemons = all }) (turns_renew at x.daemons now.daemons count))
+        ∙ noted (renewed at x.daemons now.daemons) (text_eq x.still now.still) refl
+        ∙ grind_qf (here, program, processors, memory)
+
+-- And after telling everything the machine is at what there was to say.
+pub what_was_told_is_said : (x : State) (at : ℕ) (now : Now) → said (apply x at (Change.Enter now)) ≡ now
+what_was_told_is_said x at now = ap (λ all. record now { daemons = all }) (renewed_do_so at x.daemons now.daemons)
+
+nothing_turns : (from : ℕ) (all : List Daemon) → turns from all (map (λ d. d.doing) all) ≡ []
+nothing_turns from [] = refl
+nothing_turns from (one ∷ rest) = grind_qf (same_as_itself one.doing, nothing_turns (suc from) rest)
+
+-- If nothing is new, nothing is told.
+pub nothing_new_nothing_told : (x : State) → x.left ≡ false → diff x (said x) ≡ []
+nothing_new_nothing_told x here =
+    let count : length x.daemons ≡ length (map (λ d. d.doing) x.daemons) = grind lengths in
+    grind_qf (here, text_itself x.program, text_itself x.still, count, nothing_turns 0 x.daemons)
+
+-- ---- The same of the log
+
+all_are_added : (l : Log) (at : ℕ) (changes : List Change) → state (add_all l at changes) ≡ fold (state l) (stamped at changes)
+all_are_added l at [] = refl
+all_are_added l at (change ∷ rest) =
+    all_are_added (add l (record { at = at; change = change })) at rest
+    ∙ ap (λ x. fold x (stamped at rest)) (one_more l (record { at = at; change = change }))
+
+pub the_log_goes_along : (l : Log) (at : ℕ) (now : Now) → state (take_in l at now) ≡ apply (state l) at (Change.Enter now)
+the_log_goes_along l at now = all_are_added l at (diff (state l) now) ∙ the_differences_are_exact (state l) at now
+
+pub the_log_says_now : (l : Log) (at : ℕ) (now : Now) → (said (state (take_in l at now)) ≡ now) × ((state (take_in l at now)).left ≡ false)
+the_log_says_now l at now =
+    let is = the_log_goes_along l at now in
+    (ap said is ∙ what_was_told_is_said (state l) at now, ap (λ x. x.left) is)
+
+pub no_news_no_transaction : (l : Log) (at : ℕ) (now : Now) → is_news l now ≡ false → take_in l at now ≡ l
+no_news_no_transaction l at now e = go (diff (state l) now) refl
+  where
+    go : (told : List Change) → diff (state l) now ≡ told → take_in l at now ≡ l
+    go [] is = ap (add_all l at) is
+    go (change ∷ rest) is = absurd (grind_qf (e, is))

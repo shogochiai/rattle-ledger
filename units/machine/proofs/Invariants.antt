@@ -1,0 +1,29 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.machine.crate.given use diff-given, renewed-given, impl-Log-state-given, impl-Log-take_in-given
+use Rattle.machine.specs.Machine as specs
+from RattleGenerated.Prelude use length, ◌++◌, ◌≡◌
+from native.List use drop
+from std.List use map
+
+abbrev pub renewed {𝓁} : renewed-given {𝓁, _}
+renewed = record {
+  loop-i = λ it. it.all ++ specs.renewed it.at (drop it.i it.olds.now) (drop it.i it.news.now) ≡ specs.renewed it.at it.olds.now it.news.now;
+}
+
+abbrev pub diff {𝓁} : diff-given {𝓁, _}
+diff = record {
+  loop-i = λ it.
+      (it.told ++ specs.turns it.i (drop it.i it.x.now.daemons) (drop it.i it.now.now.daemons)
+        ≡ specs.turns 0 it.x.now.daemons it.now.now.daemons)
+      × (length it.x.now.daemons ≡ length it.now.now.daemons);
+}
+
+abbrev pub impl-Log-state {𝓁} : impl-Log-state-given {𝓁, _}
+impl-Log-state = record { loop-it = λ it. specs.fold it.state it.it-iterator ≡ specs.state it.self.now; }
+
+abbrev pub impl-Log-take_in {𝓁} : impl-Log-take_in-given {𝓁, _}
+impl-Log-take_in = record {
+  loop-change = λ it. specs.add_all it.self.old it.at it.change-iterator ≡ specs.take_in it.args.self.old it.at it.now.now;
+}
