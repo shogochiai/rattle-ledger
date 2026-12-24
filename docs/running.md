@@ -47,7 +47,7 @@ It listens at 127.0.0.1 only. Any machine gives the same answer, so it is enough
 
 The first start makes `page-key`, unless there is one. If the address can move from one machine to another, put the same key into all homes. A new key counts from the next question on.
 
-It answers one question after the other. One that says nothing is let go after five seconds. While git waits for the board, the page still answers at once, but this machine is told as it was when git began.
+It answers one question after the other, and nobody holds it for longer than five seconds. While git waits for the board, the page still answers at once, but this machine is told as it was when git began.
 
 ## When something is missing
 

@@ -108,8 +108,9 @@ pub fn serve<F: Fn() -> String>(mut stream: TcpStream, millis: u64, key: &str, t
     let end = Instant::now() + Duration::from_millis(millis);
     let answer = reply(&question_on(&mut stream, end), key, text);
     let left = end.saturating_duration_since(Instant::now());
+    // One `write` goes on until all is taken or its time is over. `write_all` would then begin the next one with the same time, again and again.
     // Whether the other side gets it is its own matter.
-    let _ = stream.set_write_timeout(Some(left)).and_then(|_| stream.write_all(&answer)).and_then(|_| stream.shutdown(Shutdown::Write));
+    let _ = stream.set_write_timeout(Some(left)).and_then(|_| stream.write(&answer)).and_then(|_| stream.shutdown(Shutdown::Write));
     // Whoever closes a connection with something unread in it may take the answer back. So the rest is read, too.
     if answer.starts_with(b"HTTP/1.1 200") {
         while more(&mut stream, &mut Vec::new(), end) {}

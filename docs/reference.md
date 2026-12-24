@@ -136,9 +136,9 @@ Shown for the inputs of its tests: t_page::what_is_answered, t_page::who_knows_t
 
 The page on a connection
 
-`serve` reads in parts until `asked` gives something other than `Part` or nothing comes any more, writes what `reply` gives, and shuts its writing side (`Shutdown::Write`). After a 200 it reads on without keeping anything until nothing comes any more, and after any other status it ends at once, however much time there is. Its whole work has `millis` milliseconds: before each read and before the write the time left is the timeout of the stream, and when none is left the stream refuses it, so nothing is read or written. An end, an error and the end of the time all mean that nothing came; no error goes to the caller, and the stream is closed when `serve` ends. A question may come in parts, and bytes behind its head don't prevent the answer. A client that leaves early gets status 400. If the other side neither ends its question nor the connection, `serve` ends after `millis`, and not before.
+`serve` reads in parts until `asked` gives something other than `Part` or nothing comes any more, writes what `reply` gives, and ends its writing side. After a 200 it reads on until nothing comes any more, so bytes behind the head don't prevent the answer. After any other status it ends at once, however much time there is. A client that leaves early gets status 400. All of this has `millis` milliseconds together: if the other side only waits, sends one byte after the other, or takes a long answer little by little, `serve` ends when they are over, and not before. If there is no time at all, nothing is said.
 
-Shown for the inputs of its tests: t_page::the_page_answers, t_page::a_question_comes_in_parts, t_page::much_behind_the_head, t_page::a_client_that_leaves_early, t_page::a_stranger_is_let_go, t_page::nobody_holds_the_page, t_page::a_question_shares_the_time, t_page::the_write_keeps_the_time_left, t_page::the_page_swallows_errors, t_page::the_stream_is_closed
+Shown for the inputs of its tests: t_page::the_page_answers, t_page::a_question_comes_in_parts, t_page::much_behind_the_head, t_page::a_client_that_leaves_early, t_page::a_stranger_is_let_go, t_page::nobody_holds_the_page, t_page::the_time_is_for_all_of_it
 
 ### REQ_TEXTS_NAMES
 

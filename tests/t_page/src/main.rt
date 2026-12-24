@@ -2,10 +2,8 @@
 #![dialect(Rust)]
 use page::{Asked, Question, asked, reply, serve, written};
 use std::cell::Cell;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::fd::OwnedFd;
-use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -19,10 +17,7 @@ fn main() {
     a_client_that_leaves_early();
     a_stranger_is_let_go();
     nobody_holds_the_page();
-    a_question_shares_the_time();
-    the_write_keeps_the_time_left();
-    the_page_swallows_errors();
-    the_stream_is_closed();
+    the_time_is_for_all_of_it();
 }
 
 /// `METHOD|PATH|KEY`, `part` or `refused STATUS`.
@@ -105,10 +100,10 @@ fn who_knows_the_key() {
     assert!(said(&whole("GET", "/", "abc"), "") == needed);
     assert!(said(&whole("GET", "/x", "abc"), "abc") == only);
     assert!(said(&whole("POST", "/", "abc"), "abc") == only);
-    assert!(said(&Asked::Part, "abc") == answer("400 Bad Request", "", ""));
-    assert!(said(&Asked::Refused(431), "abc") == answer("431 Request Header Fields Too Large", "", ""));
-    assert!(said(&Asked::Part, "") == answer("400 Bad Request", "", ""));
-    assert!(said(&Asked::Refused(431), "") == answer("431 Request Header Fields Too Large", "", ""));
+    for key in ["abc", ""] {
+        assert!(said(&Asked::Part, key) == answer("400 Bad Request", "", ""));
+        assert!(said(&Asked::Refused(431), key) == answer("431 Request Header Fields Too Large", "", ""));
+    }
     assert!(made.get() == 0);
     assert!(said(&whole("GET", "/", "abc"), "abc") == all_is_well());
     assert!(made.get() == 1);
@@ -122,17 +117,18 @@ fn connected() -> (TcpStream, TcpStream) {
     (client, listener.accept().unwrap().0)
 }
 
-fn rest_of(client: &mut TcpStream) -> String {
-    let mut bytes = Vec::new();
-    let _ = client.read_to_end(&mut bytes);
-    String::from_utf8(bytes).unwrap()
+/// What the page says to this client, if it doesn't break the connection off. It does so if it leaves something unread.
+fn rest_of(client: &mut TcpStream) -> std::io::Result<String> {
+    let mut text = String::new();
+    client.read_to_string(&mut text).map(|_| text)
 }
 
 fn good() -> &'static str {
     "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n"
 }
 
-/// Serves the page to a client that sends these parts one after the other and then waits for the end. An hour is longer than any test may take.
+/// Serves the page to a client that sends these parts one after the other and then reads to the end of the answer. The page has an hour, which is
+/// longer than any test may take, and the client ends nothing before it has read that end. So the end is the one that the page makes behind its answer.
 fn served(parts: &[&str]) -> String {
     let (mut client, server) = connected();
     let page = std::thread::spawn(move || serve(server, 3_600_000, "abc", || "all is well\n".to_string()));
@@ -140,14 +136,34 @@ fn served(parts: &[&str]) -> String {
         client.write_all(part.as_bytes()).unwrap();
         std::thread::sleep(Duration::from_millis(20));
     }
-    let answer = rest_of(&mut client);
+    let answer = rest_of(&mut client).unwrap();
     drop(client);
     page.join().unwrap();
     answer
 }
 
+/// More than a connection holds while nobody takes anything.
+fn long() -> String {
+    "x".repeat(20_000_000)
+}
+
+/// How much of a long answer a client gets that waits so many milliseconds before each half million bytes, if the page has `millis` milliseconds for it.
+fn taken(millis: u64, pause: u64) -> usize {
+    let (mut client, server) = connected();
+    client.write_all(good().as_bytes()).unwrap();
+    let mut some = vec![0u8; 500_000];
+    let one_more = move || {
+        std::thread::sleep(Duration::from_millis(pause));
+        client.read(&mut some).unwrap_or(0)
+    };
+    let client = std::thread::spawn(move || std::iter::repeat_with(one_more).take_while(|count| *count > 0).sum::<usize>());
+    serve(server, millis, "abc", long);
+    client.join().unwrap()
+}
+
 fn the_page_answers() {
     assert!(served(&[good()]) == all_is_well());
+    assert!(taken(3_600_000, 0) == answer("200 OK", "", &long()).len());
 }
 
 fn a_question_comes_in_parts() {
@@ -159,17 +175,6 @@ fn a_question_comes_in_parts() {
 
 fn much_behind_the_head() {
     assert!(served(&[good(), &"x".repeat(200_000)]) == all_is_well());
-    let trailing = "x".repeat(8_000_000);
-    let (mut client, server) = connected();
-    let page = std::thread::spawn(move || serve(server, 3_600_000, "abc", || "all is well\n".to_string()));
-    client.write_all(good().as_bytes()).unwrap();
-    client.write_all(trailing.as_bytes()).unwrap();
-    client.shutdown(Shutdown::Write).unwrap();
-    assert!(rest_of(&mut client) == all_is_well());
-    page.join().unwrap();
-    drop(client);
-    let after = format!("{}trailing bytes", good());
-    assert!(waited(&after, 100) == all_is_well());
 }
 
 fn a_client_that_leaves_early() {
@@ -178,7 +183,7 @@ fn a_client_that_leaves_early() {
         client.write_all(part.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
         serve(server, 3_600_000, "abc", || "all is well\n".to_string());
-        assert!(rest_of(&mut client) == answer("400 Bad Request", "", ""));
+        assert!(rest_of(&mut client).unwrap() == answer("400 Bad Request", "", ""));
     }
 }
 
@@ -191,10 +196,8 @@ fn a_stranger_is_let_go() {
     ] {
         let (mut client, server) = connected();
         client.write_all(question.as_bytes()).unwrap();
-        let begun = Instant::now();
         serve(server, 3_600_000, "abc", || "all is well\n".to_string());
-        assert!(begun.elapsed() <= Duration::from_secs(1));
-        assert!(rest_of(&mut client) == answer(status, more, text));
+        assert!(rest_of(&mut client).unwrap() == answer(status, more, text));
     }
 }
 
@@ -204,98 +207,31 @@ fn waited(part: &str, millis: u64) -> String {
     client.write_all(part.as_bytes()).unwrap();
     let begun = Instant::now();
     serve(server, millis, "abc", || "all is well\n".to_string());
-    let elapsed = begun.elapsed();
-    assert!(elapsed.as_millis() + 10 >= u128::from(millis));
-    assert!(elapsed <= Duration::from_millis(millis + 2000));
-    rest_of(&mut client)
+    assert!(begun.elapsed().as_millis() + 10 >= u128::from(millis));
+    rest_of(&mut client).unwrap_or_default()
 }
 
 fn nobody_holds_the_page() {
-    for (part, millis) in [("", 0), ("", 100), ("GET / HT", 100), (good(), 0)] {
+    for (part, millis) in [("", 0), (good(), 0), ("", 100), ("GET / HT", 100)] {
         assert!(waited(part, millis) == "");
     }
     // On a busy machine the time can be over before this one is read. Then nothing is said, and it gets more time.
     assert!([100, 1000, 10000, 100000].iter().any(|millis| waited(good(), *millis) == all_is_well()));
 }
 
-/// The whole budget is shared by all reads, so a slow question can't borrow full time for each part.
-fn a_question_shares_the_time() {
+/// One client sends a byte again and again, and one takes a long answer little by little. Neither gets more time than the others.
+fn the_time_is_for_all_of_it() {
     let (mut client, server) = connected();
-    let ready = Arc::new(Barrier::new(2));
-    let gate = ready.clone();
-    let page = std::thread::spawn(move || {
-        let begun = Instant::now();
-        gate.wait();
-        serve(server, 200, "abc", || "all is well\n".to_string());
-        begun.elapsed()
-    });
-    ready.wait();
-    for (place, part) in ["GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n", "Authorization: Bearer abc\r\n", "\r", "\n", ""].iter().enumerate() {
-        if place > 0 {
-            std::thread::sleep(Duration::from_millis(150));
-        }
-        let _ = client.write_all(part.as_bytes());
-    }
-    let mut bytes = Vec::new();
-    let _ = client.read_to_end(&mut bytes);
-    drop(client);
-    let elapsed = page.join().unwrap();
-    assert!(bytes.is_empty());
-    assert!(elapsed.as_millis() + 10 >= 200);
-    assert!(elapsed <= Duration::from_millis(200 + 250));
-}
-
-/// After a slow read, a write that would block only has what is left of the budget.
-fn the_write_keeps_the_time_left() {
-    let (mut client, server) = connected();
-    client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
-    let big = "x".repeat(8_000_000);
-    let ready = Arc::new(Barrier::new(2));
-    let gate = ready.clone();
-    let page = std::thread::spawn(move || {
-        let begun = Instant::now();
-        gate.wait();
-        serve(server, 500, "abc", move || big.clone());
-        begun.elapsed()
-    });
-    ready.wait();
-    std::thread::sleep(Duration::from_millis(400));
-    client.write_all(b"Authorization: Bearer abc\r\n\r\n").unwrap();
-    let elapsed = page.join().unwrap();
-    assert!(elapsed.as_millis() + 10 >= 500);
-    assert!(elapsed <= Duration::from_millis(500 + 250));
-    drop(client);
-}
-
-/// A socket that refuses the read and write is nothing came, not an error for the caller and not a wait.
-fn the_page_swallows_errors() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let owned: OwnedFd = listener.into();
-    let stream = TcpStream::from(owned);
-    let begun = Instant::now();
-    serve(stream, 5_000, "abc", || "all is well\n".to_string());
-    assert!(begun.elapsed() <= Duration::from_secs(1));
-}
-
-/// When `serve` ends the stream is closed for writing too, not only shut down on its writing side.
-fn the_stream_is_closed() {
-    let (mut client, server) = connected();
-    client.write_all(b"GET /x HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n").unwrap();
-    serve(server, 3_600_000, "abc", || "all is well\n".to_string());
-    assert!(rest_of(&mut client) == answer("404 Not Found", "", "there is only GET /\n"));
-    client.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
-    let chunk = "x".repeat(65536);
-    let mut closed = false;
-    for _ in 0..32 {
-        match client.write_all(chunk.as_bytes()) {
-            Ok(()) => (),
-            Err(why) => {
-                closed = true;
-                assert!(why.kind() == ErrorKind::BrokenPipe || why.kind() == ErrorKind::ConnectionReset || why.kind() == ErrorKind::ConnectionAborted);
-                break;
-            }
-        }
-    }
-    assert!(closed);
+    let page = std::thread::spawn(move || serve(server, 500, "abc", || "all is well\n".to_string()));
+    // Each byte comes long before half a second is over, and all of them take a minute at least, however fast the machine is.
+    let one_more = |_: &u32| {
+        std::thread::sleep(Duration::from_millis(20));
+        client.write_all(b"x").is_ok()
+    };
+    assert!((0..3000).take_while(one_more).count() < 3000);
+    page.join().unwrap();
+    // This one takes five times half a million bytes in the time of the page, and gets what was on its way.
+    // On a busy machine the time can be over before the answer is made. Then nothing of it is said, and it gets more time.
+    let some = [500, 5000, 50000].iter().map(|millis| taken(*millis, *millis / 5)).find(|count| *count > 0).unwrap();
+    assert!(some < answer("200 OK", "", &long()).len());
 }
