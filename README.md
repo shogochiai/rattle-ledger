@@ -1,37 +1,44 @@
 # rattle-ledger
 
-A few machines, each with some daemons that do work, and one question: what are all of them at? Any one of these machines
-can answer it.
+For whoever has a few machines at home or in the cloud, with programs on them that work by themselves: **ask any one of the machines, and it says what all of them are at.**
 
-Each machine writes only its own place on a board that all of them share, and reads all places. There is no order among the
-machines, nobody who leads, no vote and no block. So one machine alone can go on while all others sleep, and a new one
-asks nobody. The board is a private git repository, and what git gives is enough: a push that is taken only if nothing has
-changed since the look. That one push also settles which machine does a work that several could do. It is the form of
-Disk Paxos, with one disk.
+    1 of 2 machines are here, 1 of their 2 daemons are at work. Board read: 5 s ago.
+    attic-4a03282d2f7f6494 says so at 2026-12-23T12:16:20Z.
 
-`docs/model.md` (in Japanese) says what each part is, what changes it, what never happens and what always happens at last,
-with short proofs. Three units are that model in Rattle, and their theorems have the same names there and here:
+    attic-4a03282d2f7f6494 is here, heard 0 s ago: builder 12
+      1  shop 84, Let the cart keep its items for a week: measuring (this step began 20 s ago, this work 16 min ago)
+      2  free (this began 20 s ago)
+      What ended last, or waits for somebody:
+        2026-12-23T12:16:00Z shop 85, Show the price with tax: waits for your vote
+        2026-12-23T09:30:00Z shop 83, Sort the shelves by size: merged as version 83
 
-- `machine`: what a machine is at. Nobody sets that. It is the fold of the machine's transactions, and those are the
-  differences between what was told last and what its daemons' program says now.
-- `texts`: the JSON texts that the program reads and writes, turned into the types of `machine` and back.
-- `board`: what a machine knows of all others, the clock that they have in common, who is silent, when a machine writes and
-  when it reads, and how it sees that somebody else has its key.
-- `claim`: who has a work, and when a work is free again.
+    barn-4438fa1940e7d6e2 is silent since 2026-12-23T11:10:00Z, 1 h 6 min ago: it is off, asleep or cut off. When it was heard last: builder 11
+      1  free (this began at 2026-12-23T10:50:00Z)
+      2  blog 7, Sort the posts by date: writing (this step began at 2026-12-23T11:06:00Z, this work at 2026-12-23T10:50:00Z)
+      What ended last, or waits for somebody:
+        2026-12-23T09:11:00Z blog 6, Give each post an address of its own: merged as version 41
 
-They read no file, no clock and no board, so every program can use them. Every function is proved to give what its contract
-says, every path is taken by a test, and every requirement in `spec/requirements.txt` has tests that show it. The
-repository is kept by luci.rt, which measures all this before it accepts a change. `docs/rules.md` has the rules.
+No server is needed, and no open port. The machines meet in a private git repository, such as one at GitHub: each writes only its own place there and reads all places. So they needn't reach each other, one alone can go on while all others sleep, and a new one asks nobody. While the repository is out of reach, each machine goes on and says of when its knowledge is. There is no leader, no vote and no block. It is the form of Disk Paxos, with one disk.
 
-The program `ledger` does what the model says, with files, git and a page. `docs/formats.md` says what it reads and
-writes, and `docs/running.md` how it is run on a machine.
+What your own program has to do for it is one small file, renewed once a minute: what each of its daemons is at.
 
-The unit `page` serves one page of plain text at a port of its own machine, for whoever knows its key.
+## Get it
 
-The unit `git` is the board: a git repository that machines share, and this machine's copy of it.
+The program is one file for Linux on x86-64, and needs git. It is written in [Rattle](https://github.com/anthropics/rattle), and there is nothing to download yet. The README of [rattle-std](../../../rattle-std), the repository beside this one, says how to build the compiler. With that, this builds the program, here in this folder:
 
-The unit `answer` turns what is known of all machines and the time into the one plain text that a person, or a program that reads as a person does, reads.
+    sh build.sh PATH/rattle/rattle ledger
 
-The unit `home` reads and writes the files of one machine's folder: its lock, settings, keys, own record, page key, size and what its program says now.
+## Run it
 
-The unit `packet` writes and reads the packet: the two lines by which a machine says what it is at, and how the others know that it was this machine.
+    mkdir -m 700 HOME-OF-THE-LEDGER
+    echo '{"board":"https://github.com/YOU/YOUR-BOARD.git"}' > HOME-OF-THE-LEDGER/settings.json
+    ./ledger run HOME-OF-THE-LEDGER &
+    curl -H "Authorization: Bearer $(cat HOME-OF-THE-LEDGER/page-key)" http://127.0.0.1:8471/
+
+`docs/running.md` has the rest: the login, a service, the page for a phone, and what to do when something is missing. `docs/formats.md` says what the program reads and writes.
+
+## Why to believe it
+
+`docs/model.md` (in Japanese) says what each part is, what changes it, what never happens and what always happens at last, with short proofs. The units `machine`, `board` and `claim` are that model in Rattle, with the same theorems, checked by the compiler. They read no file, no clock and no board, so other programs can use them. All other units touch files, git and the network, and have tests for every path. `docs/reference.md` lists what is required of each.
+
+The repository is written and measured by luci.rt, a program that isn't public. Nothing here needs it.

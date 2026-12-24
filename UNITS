@@ -10,6 +10,7 @@ lib packet base64 json shake mldsa machine board texts
 lib home base64 mldsa machine texts
 lib git process dates
 lib node mldsa machine board texts answer packet home git
+bin ledger answer page home node
 test t_machine machine
 test t_board board
 test t_claim claim

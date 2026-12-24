@@ -1,0 +1,13 @@
+# Paths that no test takes, each with the reason why none can. See docs/rules.md.
+# The process itself. A test can use nothing of a `bin`, so whatever a test could call is in a `lib`: what a second of the program does in
+# `node`, the questions in `page`, the answer in `answer`, and the files in `home`.
+prefix ledger::main :: It reads the arguments of the process and ends the process.
+prefix ledger::wall :: It reads the clock of the machine for the other functions of this process.
+prefix ledger::text :: It runs in the second thread of the process, that of the page, by the clock of the machine.
+prefix ledger::answers :: It is the second thread of the process: it takes connections for as long as the process lives, and never returns.
+prefix ledger::run :: It is the process itself: it starts the second thread, and it never returns but with an error.
+prefix ledger::leave :: It is the process itself: it opens the home, and by the clock of the machine it says goodbye on the board.
+exact global::extern-allocate entry [] return :: It leads from a linked program to its allocator. The recorder allocates, too, so the compiler puts no calls that record paths into it.
+exact global::extern-allocate_zeroed entry [] return :: It leads from a linked program to its allocator. The recorder allocates, too, so the compiler puts no calls that record paths into it.
+exact global::extern-deallocate entry [] return :: It leads from a linked program to its allocator. The recorder allocates, too, so the compiler puts no calls that record paths into it.
+exact global::extern-reallocate entry [] return :: It leads from a linked program to its allocator. The recorder allocates, too, so the compiler puts no calls that record paths into it.

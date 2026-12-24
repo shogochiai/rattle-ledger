@@ -1,0 +1,77 @@
+//! `ledger run HOME` tells the board what this machine is at, reads what the others are at, and answers for all. `ledger leave HOME` says
+//! goodbye for good.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use answer::Seen;
+use node::{Clock, Node};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What this machine's own clock shows.
+fn wall() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |it| it.as_secs())
+}
+
+/// What the page says now.
+fn text(shared: &Mutex<(Clock, Seen)>) -> String {
+    let it = shared.lock().expect("a fault ends the whole process");
+    answer::answer(&it.1, it.0.at(wall()))
+}
+
+/// Answers one question after the other, each within five seconds.
+fn answers(listener: &TcpListener, home: &str, shared: &Mutex<(Clock, Seen)>) {
+    loop {
+        let Ok((stream, _)) = listener.accept() else {
+            std::thread::sleep(Duration::from_millis(100));
+            continue;
+        };
+        let key = home::page_key(home).unwrap_or_default();
+        page::serve(stream, 5000, &key, || text(shared));
+    }
+}
+
+fn run(home: &str) -> Result<(), String> {
+    let settings = home::settings(home)?;
+    let mut node = Node::open(home, &settings)?;
+    home::make_page_key(home)?;
+    let port = settings.port;
+    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|why| format!("port {port}: {why}"))?;
+    let shared = Arc::new(Mutex::new((node.clock(), node.seen(wall()))));
+    let (at, theirs) = (home.to_string(), shared.clone());
+    std::thread::spawn_detached(move || answers(&listener, &at, &theirs));
+    println!("ledger: {} answers at http://127.0.0.1:{port}/", node.name());
+    let mut told = String::new();
+    loop {
+        node.turn(wall);
+        *shared.lock().expect("a fault ends the whole process") = (node.clock(), node.seen(wall()));
+        let trouble = node.trouble().join(" ");
+        if trouble != told {
+            println!("ledger: {}", if trouble.is_empty() { "all goes well again" } else { &trouble });
+            told = trouble;
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn leave(home: &str) -> Result<(), String> {
+    let mut node = Node::open(home, &home::settings(home)?)?;
+    node.leave(wall)?;
+    println!("{} has left", node.name());
+    Ok(())
+}
+
+fn main() {
+    let words: Vec<String> = std::env::args().skip(1).collect();
+    let words: Vec<&str> = words.iter().map(|it| it.as_str()).collect();
+    let end = match words.as_slice() {
+        ["run", home] => run(home),
+        ["leave", home] => leave(home),
+        _ => Err("ledger run HOME or ledger leave HOME".to_string()),
+    };
+    if let Err(why) = end {
+        eprintln!("ledger: {why}");
+        std::process::exit(1);
+    }
+}
