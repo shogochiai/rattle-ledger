@@ -1,14 +1,12 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-
-use git::{Board, Place, Said, places, time};
+use git::{Board, Said};
 use process::{End, Limits, Program};
 use std::fs::Permissions;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::os::unix::fs::PermissionsExt;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::sync::{Arc, Mutex};
 
 fn main() {
     what_a_failure_says();
@@ -19,369 +17,264 @@ fn main() {
     things_that_are_no_texts();
     a_board_that_isnt_there();
     a_broken_copy();
+    what_a_person_has_set();
     everybody_can_read_it();
     a_board_that_asks_for_a_login();
     a_board_that_tells_the_time();
 }
 
-fn said(end: End, output: &str) -> Said {
-    Said { end, output: output.as_bytes().to_vec() }
+fn public() -> String {
+    "Everybody can read this board, so this machine writes nothing there. Make its repository private.".to_string()
 }
 
-fn git_names() -> Vec<String> {
-    process::own_names()
-        .into_iter()
-        .filter(|name| !name.starts_with("GIT_") && !name.starts_with("LC_ALL="))
-        .chain(
-            [
-                "LC_ALL=C",
-                "GIT_TERMINAL_PROMPT=0",
-                "GIT_ASKPASS=",
-                "GIT_AUTHOR_NAME=ledger",
-                "GIT_AUTHOR_EMAIL=ledger",
-                "GIT_COMMITTER_NAME=ledger",
-                "GIT_COMMITTER_EMAIL=ledger",
-                "GIT_TRACE_CURL=1",
-                "GIT_TRACE_CURL_NO_DATA=1",
-            ]
-            .iter()
-            .map(|name| name.to_string()),
-        )
-        .collect()
+fn why(end: End, text: &str) -> String {
+    Said { end, output: text.as_bytes().to_vec() }.why()
 }
 
-fn git(folder: &str, extra: &[&str]) -> Said {
-    let words: Vec<String> = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
-        .iter()
-        .map(|word| word.to_string())
-        .chain(extra.iter().map(|word| word.to_string()))
-        .collect();
-    let program = Program { words, folder: folder.to_string(), names: git_names(), fence: None };
-    let limits = Limits { millis: 60_000, bytes: 16_777_216 };
-    match process::run(&program, &limits, || true) {
-        Ok(ended) => Said { end: ended.end, output: ended.output },
-        Err(reason) => Said { end: End::Unwanted, output: format!("fatal: {reason}").into_bytes() },
+/// Runs git in this folder and gives what it says, without the blanks around it.
+fn git(folder: &str, words: &[&str]) -> String {
+    let words = [&["git", "-c", "user.name=x", "-c", "user.email=x"], words].concat().iter().map(|it| it.to_string()).collect();
+    let program = Program { words, folder: folder.to_string(), names: process::own_names(), fence: None };
+    let ended = process::run(&program, &Limits { millis: 60_000, bytes: 1_000_000 }, || true).unwrap();
+    assert!(ended.end == End::Exited(0));
+    String::from_utf8_lossy(&ended.output).trim().to_string()
+}
+
+/// A new folder with an empty board `board.git` in it, and the homes `one` and `two`.
+fn made(name: &str) -> String {
+    let folder = format!("/tmp/t_git-{name}");
+    for one in ["board.git", "one", "two"] {
+        std::fs::create_dir_all(format!("{folder}/{one}")).unwrap();
     }
+    git(&format!("{folder}/board.git"), &["init", "--quiet", "--bare", "."]);
+    folder
 }
 
-fn must(folder: &str, extra: &[&str]) -> Vec<u8> {
-    let said = git(folder, extra);
-    assert!(said.end == End::Exited(0));
-    said.output
+fn home(folder: &str, name: &str) -> Board {
+    Board { address: format!("{folder}/board.git"), home: format!("{folder}/{name}") }
 }
 
-fn must_text(folder: &str, extra: &[&str]) -> String {
-    String::from_utf8_lossy(&must(folder, extra)).trim().to_string()
+/// What git calls this text, once the home has it in a file.
+fn value(board: &Board, text: &str) -> String {
+    std::fs::write(format!("{}/packet", board.home), text).unwrap();
+    board.value("packet").unwrap()
 }
 
-fn make_root(name: &str) -> String {
-    let root = format!("/tmp/t_git-{}/{name}", std::process::id());
-    let _ = std::fs::remove_dir_all(root.as_str());
-    std::fs::create_dir_all(root.as_str()).unwrap();
-    root
+/// `NAME=VALUE=TEXT;` of each place that a look finds.
+fn seen(board: &Board) -> String {
+    board.look().unwrap().places.iter().map(|it| format!("{}={}={};", it.name, it.value, it.text)).collect()
 }
 
-fn bare_board(address: &str) {
-    std::fs::create_dir_all(address).unwrap();
-    let _ = must(address, &["init", "--quiet", "--bare", "."]);
-}
-
-fn clean(root: &str) {
-    let _ = std::fs::remove_dir_all(root);
-}
-
-fn listed(all: &[Place]) -> Vec<String> {
-    all.iter().map(|it| format!("{}|{}|{}", it.name, it.value, it.text)).collect()
-}
-
-fn has_headers(bytes: &[u8]) -> bool {
-    bytes.windows(4).any(|part| part == b"\r\n\r\n")
-}
-
-fn serve(listener: TcpListener, response: &[u8], stop: &AtomicBool) -> Vec<String> {
-    listener.set_nonblocking(true).unwrap();
-    let mut requests = Vec::new();
-    while !stop.load(Ordering::SeqCst) {
-        match listener.accept() {
-            Ok((mut stream, _)) => {
-                let mut request = Vec::new();
-                let mut buffer = [0u8; 1024];
-                while !has_headers(&request) {
-                    let count = stream.read(&mut buffer).unwrap_or(0);
-                    if count == 0 {
-                        break;
-                    }
-                    request.extend(buffer[..count].iter().copied());
-                }
-                requests.push(String::from_utf8_lossy(&request).to_string());
-                let _ = stream.write_all(response);
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(1)),
-        }
-    }
-    requests
-}
-
-fn with_server<F: FnOnce(u16)>(response: &[u8], client: F) -> Vec<String> {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let stop = AtomicBool::new(false);
-    let stop_ref = &stop;
-    let response_ref = response;
-    let (requests, ()) = std::thread::join(
-        move || serve(listener, response_ref, stop_ref),
-        move || {
-            client(port);
-            stop_ref.store(true, Ordering::SeqCst);
-        },
-    );
-    requests
+/// The same of what was there at the last look, or nothing if there is no copy.
+fn kept(board: &Board) -> Option<String> {
+    Some(board.kept()?.iter().map(|it| format!("{}={}={};", it.name, it.value, it.text)).collect())
 }
 
 fn what_a_failure_says() {
-    assert!(said(End::Exited(1), "error: b\nhint: c\nfatal: a\nfatal: d\n").why() == "git: fatal: a");
-    assert!(said(End::Exited(1), "remote: x\nerror: b\nerror: c\n").why() == "git: error: b");
-    assert!(said(End::Exited(1), "remote: x\nremote: y\n").why() == "git: remote: x");
-    assert!(said(End::Exited(3), "To a\n xfatal: no\n").why() == "git: it ended without a word");
-    assert!(said(End::Unwanted, "fatal: git: found in none of the folders of PATH").why() == "git: fatal: git: found in none of the folders of PATH");
-    assert!(said(End::TimeUp, "").why() == "git: no answer within a minute");
-    assert!(said(End::TimeUp, "fatal: too slow\n").why() == "git: no answer within a minute");
-    assert!(said(End::Exited(128), "fatal: Authentication failed for 'https://example.com/b.git/'\n").why() == "git: fatal: Authentication failed for 'https://example.com/b.git/'. Its login isn't taken there");
-    assert!(said(End::Exited(128), "fatal: could not read Username for 'https://example.com'\n").why() == "git: fatal: could not read Username for 'https://example.com'. Its login isn't taken there");
-    assert!(said(End::Exited(1), "error: 403 Forbidden\n").why() == "git: error: 403 Forbidden. Its login isn't taken there");
-    assert!(said(End::Exited(1), "fatal: got error: 403 from server\n").why() == "git: fatal: got error: 403 from server. Its login isn't taken there");
+    assert!(why(End::Exited(1), "error: b\nhint: c\nfatal: a\nfatal: d\n") == "git: fatal: a");
+    assert!(why(End::Exited(1), "remote: x\nerror: b\nerror: c\n") == "git: error: b");
+    assert!(why(End::Exited(1), "remote: x\nremote: y\n") == "git: remote: x");
+    assert!(why(End::Exited(3), "To a\n xfatal: no\n") == "git: it ended without a word");
+    assert!(why(End::Unwanted, "fatal: git: found in none of the folders of PATH") == "git: fatal: git: found in none of the folders of PATH");
+    assert!(why(End::TimeUp, "fatal: a\n") == "git: no answer within a minute");
+    for text in ["fatal: Authentication failed for 'https://x/b.git/'", "fatal: could not read Username for 'https://x'", "error: 403 Forbidden"] {
+        assert!(why(End::Exited(128), text) == format!("git: {text}. Its login isn't taken there"));
+    }
 }
 
 fn who_can_read_a_board() {
-    let public = "Everybody can read this board, so this machine writes nothing there. Make its repository private.";
-    assert!(said(End::Exited(0), "").is_private() == Err(public.to_string()));
-    assert!(said(End::Exited(0), "fatal: anything\n").is_private() == Err(public.to_string()));
-    assert!(said(End::Exited(128), "x\nfatal: could not read Username for 'https://example.com': terminal prompts disabled\n").is_private() == Ok(()));
-    assert!(said(End::Exited(128), "noise could not read Username noise\n").is_private() == Ok(()));
-    assert!(said(End::TimeUp, "could not read Username\n").is_private() == Ok(()));
-    assert!(said(End::Exited(1), "").is_private() == Err("git: it ended without a word".to_string()));
-    assert!(said(End::Exited(128), "fatal: repository 'x' not found\n").is_private() == Err("git: fatal: repository 'x' not found".to_string()));
-    assert!(said(End::TimeUp, "fatal: too slow\n").is_private() == Err("git: no answer within a minute".to_string()));
+    let of = |end: End, text: &str| Said { end, output: text.as_bytes().to_vec() }.is_private();
+    assert!(of(End::Exited(0), "") == Err(public()));
+    assert!(of(End::Exited(128), "x\nfatal: could not read Username for 'https://x': terminal prompts disabled\n") == Ok(()));
+    assert!(of(End::Exited(128), "fatal: repository 'x' not found\n") == Err("git: fatal: repository 'x' not found".to_string()));
+    assert!(of(End::TimeUp, "") == Err("git: no answer within a minute".to_string()));
 }
 
 fn when_a_server_answered() {
     let line = "11:36:01.123456 http.c:639              <= Recv header: date: Wed, 23 Dec 2026 11:36:01 GMT";
-    assert!(time(&format!("before\n{line}\nafter")) == Some(1798025761));
-    let earlier = "11:35:01.000000 http.c:639              <= Recv header: date: Wed, 23 Dec 2026 11:35:01 GMT";
-    let later = "11:37:01.000000 http.c:639              <= Recv header: date: Wed, 23 Dec 2026 11:37:01 GMT";
-    assert!(time(&format!("{earlier}\n{later}")) == Some(1798025821));
-    let mixed = "11:36:01.123456 http.c:639 <= recv header: Date: Wed, 23 Dec 2026 11:36:01 GMT";
-    assert!(time(mixed) == Some(1798025761));
-    let spaced = "11:36:01.123456 http.c:639 <= recv header: date:   Wed, 23 Dec 2026 11:36:01 GMT  ";
-    assert!(time(spaced) == Some(1798025761));
-    let invalid = "11:36:01.123456 http.c:639 <= recv header: date: yesterday";
-    assert!(time(&format!("{line}\n{invalid}")) == Some(1798025761));
-    assert!(time(&format!("{invalid}\n{line}")) == Some(1798025761));
-    assert!(time("11:36:01.123456 http.c:639 => Send header: date: Wed, 23 Dec 2026 11:36:01 GMT") == None);
-    assert!(time("") == None);
+    assert!(git::time(&format!("before\n{line}\nbehind\n")) == Some(1798025761));
+    let first = "<= recv header: Date:   Thu, 01 Jan 1970 00:00:07 GMT  ";
+    assert!(git::time(&format!("{first}\n{line}\n")) == Some(1798025761));
+    assert!(git::time(&format!("{line}\n{first}")) == Some(7));
+    assert!(git::time(&format!("{line}\n<= Recv header: date: yesterday\n")) == Some(1798025761));
+    assert!(git::time("=> Send header: date: Wed, 23 Dec 2026 11:36:01 GMT") == None);
+    assert!(git::time("") == None);
 }
 
 fn what_a_listing_says() {
-    let input = b"one 11 4\na\nb\n\ntwo 22 0\n\nthree 33 \n\n";
-    assert!(listed(&places(input).unwrap()) == vec!["one|11|a\nb\n", "two|22|", "three|33|"]);
-    assert!(places(b"").unwrap().is_empty());
-    let invalid = [
-        &b"one 11 1\na\ntwo"[..],
-        &b"one 11 4\na\nb"[..],
-        &b"one 11 9\na\n"[..],
-        &b"one 11\n\n"[..],
-        &b"one 11 x\n\n"[..],
-        &b"one  11 0\n\n"[..],
-        &b"one 11 /\n\n"[..],
-        &b"one 11 \xff\n\n"[..],
-        &b"one 11 0 extra\n\n"[..],
-        &b"one 11 1\nab\n"[..],
-        &b"one 11 1\na"[..],
-        &b"one"[..],
-        &b"one 11 18446744073709551615\na\n"[..],
-        &b"one 11 18446744073709551616\na\n"[..],
-        &b"one 11 999999999999999999999\na\n"[..],
-    ];
-    for case in invalid {
-        assert!(places(case).is_none());
+    let of = |output: &[u8]| -> String { git::places(output).iter().map(|it| format!("{}={}={};", it.name, it.value, it.text)).collect() };
+    assert!(of(b"one 11 4\na\nb\n\ntwo 22 0\n\nthree 33 \n\n") == "one=11=a\nb\n;two=22=;three=33=;");
+    assert!(of(b"") == "");
+    assert!(of(b"one 11 1\n\xff\n") == "one=11=\u{fffd};");
+    for cut in ["", "two", "two 22 7", "two 22\n", "two 22 x\n", "two 22 7 x\n", "two 22 99999999999999999999\n"] {
+        assert!(of(format!("one 11 1\na\n{cut}").as_bytes()) == "one=11=a;");
     }
-    assert!(listed(&places(b"one 11 1\n\xff\n").unwrap()) == vec!["one|11|\u{FFFD}"]);
+    for (cut, came) in [("", ""), ("x", "x"), ("x\ny", "x\ny")] {
+        assert!(of(format!("one 11 1\na\ntwo 22 7\n{cut}").as_bytes()) == format!("one=11=a;two=22={came};"));
+    }
 }
 
 fn two_machines_share_a_board() {
-    let root = make_root("two");
-    let address = format!("{root}/board.git");
-    let home1 = format!("{root}/home1");
-    let home2 = format!("{root}/home2");
-    bare_board(&address);
-    std::fs::create_dir_all(home1.as_str()).unwrap();
-    std::fs::create_dir_all(home2.as_str()).unwrap();
-    let first = Board { address: address.clone(), home: home1.clone() };
-    let other = Board { address: address.clone(), home: home2.clone() };
-    assert!(first.kept().is_none());
-    let none = first.look().unwrap();
-    assert!(none.places.is_empty());
-    assert!(none.time.is_none());
-    std::fs::write(format!("{home1}/text"), "a line\nand é\n").unwrap();
-    let value = first.value("text").unwrap();
-    assert!(value.len() == 40);
-    assert!(value.chars().all(|it| it.is_ascii_hexdigit()));
-    assert!(first.put("one", &value, &value).is_err());
-    assert!(must(&address, &["for-each-ref", "refs/luci/nodes"]).is_empty());
-    assert!(first.put("one", "", &value) == Ok(()));
-    let seen = other.look().unwrap();
-    let expected = vec![format!("one|{value}|a line\nand é\n")];
-    assert!(listed(&seen.places) == expected);
-    assert!(listed(&other.kept().unwrap()) == expected);
-    assert!(first.value("missing").is_err());
-    let author = must_text(&address, &["cat-file", "-p", &value]);
-    assert!(author.contains("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904"));
-    assert!(!author.contains("\nparent "));
-    assert!(author.contains("author ledger <ledger>"));
-    assert!(author.contains("committer ledger <ledger>"));
-    let whole = String::from_utf8_lossy(&must(&address, &["cat-file", "-p", &value])).to_string();
-    assert!(whole.split_once("\n\n").unwrap().1 == "a line\nand é\n");
-    std::fs::write(format!("{home2}/text"), "x\n").unwrap();
-    let other_value = other.value("text").unwrap();
-    assert!(other_value.len() == 40);
-    assert!(other_value != value);
-    assert!(other.put("one", "", &other_value).is_err());
-    assert!(other.put("one", &other_value, &other_value).is_err());
-    assert!(listed(&other.kept().unwrap()) == vec![format!("one|{value}|a line\nand é\n")]);
-    assert!(other.put("one", &value, &other_value) == Ok(()));
-    let later = first.look().unwrap();
-    assert!(listed(&later.places) == vec![format!("one|{other_value}|x\n")]);
-    assert!(git(&format!("{home1}/board"), &["cat-file", "-e", &value]).end != End::Exited(0));
-    let _ = must(&address, &["update-ref", "-d", "refs/luci/nodes/one"]);
-    assert!(first.look().unwrap().places.is_empty());
-    assert!(first.put("one", &other_value, &other_value).is_err());
-    assert!(must(&address, &["for-each-ref", "refs/luci/nodes"]).is_empty());
-    clean(&root);
+    let folder = made("two");
+    let (one, two, board) = (home(&folder, "one"), home(&folder, "two"), format!("{folder}/board.git"));
+    assert!(kept(&one) == None);
+    let look = one.look().unwrap();
+    assert!(look.places.is_empty() && look.time == None);
+    drop(look);
+    let first = value(&one, "a line\nand é\n");
+    assert!(first.len() == 40);
+    assert!(one.value("nothing").is_err());
+    assert!(one.put("one-1", &first, &first).is_err());
+    assert!(seen(&two) == "");
+    assert!(one.put("one-1", "", &first) == Ok(()));
+    assert!(git(&board, &["cat-file", "-p", &first]).starts_with("tree 4b825dc642cb6eb9a060e54bf8d69288fbee4904\nauthor ledger <ledger> "));
+    let there = format!("one-1={first}=a line\nand é\n;");
+    assert!(seen(&two) == there);
+    let second = value(&two, "x\n");
+    for wrong in ["", second.as_str()] {
+        assert!(two.put("one-1", wrong, &second).is_err());
+        assert!(kept(&two) == Some(there.clone()) && seen(&one) == there);
+    }
+    assert!(two.put("one-1", &first, &second) == Ok(()));
+    assert!(seen(&one) == format!("one-1={second}=x\n;"));
+    git(&board, &["update-ref", "-d", "refs/luci/nodes/one-1"]);
+    assert!(seen(&one) == "" && kept(&one) == Some(String::new()));
+    assert!(one.put("one-1", &second, &second).is_err());
+    for gone in [&first, &second] {
+        assert!(!git(&format!("{folder}/one/board"), &["cat-file", "--batch-all-objects", "--batch-check"]).contains(gone.as_str()));
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 fn things_that_are_no_texts() {
-    let root = make_root("things");
-    let address = format!("{root}/board.git");
-    let home = format!("{root}/home");
-    bare_board(&address);
-    std::fs::create_dir_all(home.as_str()).unwrap();
-    let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-    let commit = must_text(&address, &["commit-tree", tree, "-m", "a message"]);
-    let blob = must_text(&address, &["hash-object", "-w", "--stdin"]);
-    let _ = must(&address, &["update-ref", "refs/luci/nodes/a/b", &commit]);
-    let _ = must(&address, &["update-ref", "refs/luci/nodes/blob", &blob]);
-    let board = Board { address, home };
-    let look = board.look().unwrap();
-    let expected = vec![format!("a/b|{commit}|a message\n"), format!("blob|{blob}|")];
-    assert!(listed(&look.places) == expected);
-    clean(&root);
+    let folder = made("things");
+    let (one, board) = (home(&folder, "one"), format!("{folder}/board.git"));
+    assert!(seen(&one) == "");
+    let long = "x".repeat(5000);
+    let large = value(&one, &long);
+    let small = value(&one, "x\n");
+    assert!(one.put("a", "", &large) == Ok(()) && one.put("b/c", "", &small) == Ok(()));
+    let blob = git(&board, &["hash-object", "-w", "--stdin"]);
+    git(&board, &["update-ref", "refs/luci/nodes/d", &blob]);
+    assert!(seen(&one) == format!("d={blob}=;b/c={small}=x\n;a={large}={long};"));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 fn a_board_that_isnt_there() {
-    let root = make_root("missing");
-    let missing = format!("{root}/nowhere");
-    let home = format!("{root}/home");
-    std::fs::create_dir_all(home.as_str()).unwrap();
-    let board = Board { address: missing, home: home.clone() };
-    assert!(board.look().err().unwrap().starts_with("git: fatal: "));
-    let copy = format!("{home}/board");
-    assert!(must_text(&copy, &["rev-parse", "--is-bare-repository"]) == "true");
-    assert!(must(&copy, &["for-each-ref"]).is_empty());
-    std::fs::write(format!("{home}/text"), "there\n").unwrap();
-    let value = board.value("text").unwrap();
-    assert!(board.put("one", "", &value).err().unwrap().starts_with("git: fatal: "));
-    let existing = format!("{root}/board.git");
-    bare_board(&existing);
-    let nowhere = format!("{root}/no-home");
-    let no_home = Board { address: existing, home: nowhere };
-    assert!(no_home.look().err().unwrap().starts_with("git: fatal: "));
-    clean(&root);
+    let folder = made("missing");
+    let one = home(&folder, "one");
+    assert!(seen(&one) == "");
+    let first = value(&one, "x\n");
+    assert!(one.put("one-1", "", &first) == Ok(()));
+    let there = format!("one-1={first}=x\n;");
+    assert!(seen(&one) == there);
+    std::fs::rename(format!("{folder}/board.git"), format!("{folder}/away.git")).unwrap();
+    assert!(one.look().err().unwrap().starts_with("git: fatal: "));
+    assert!(one.put("one-1", &first, &first).err().unwrap().starts_with("git: fatal: "));
+    assert!(kept(&one) == Some(there.clone()));
+    std::fs::rename(format!("{folder}/away.git"), format!("{folder}/board.git")).unwrap();
+    assert!(seen(&one) == there);
+    assert!(home(&folder, "nowhere").look().err().unwrap().starts_with("git: fatal: "));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 fn a_broken_copy() {
-    let root = make_root("broken");
-    let address = format!("{root}/board.git");
-    let home = format!("{root}/home");
-    bare_board(&address);
-    std::fs::create_dir_all(home.as_str()).unwrap();
-    let board = Board { address, home: home.clone() };
-    let _ = board.look().unwrap();
-    std::fs::write(format!("{home}/text"), "there\n").unwrap();
-    let value = board.value("text").unwrap();
-    assert!(board.put("one", "", &value) == Ok(()));
-    std::fs::write(format!("{home}/board/config"), "nonsense[").unwrap();
-    assert!(board.look().is_err());
-    let expected = vec![format!("one|{value}|there\n")];
-    assert!(listed(&board.look().unwrap().places) == expected);
-    std::fs::remove_dir_all(format!("{home}/board")).unwrap();
-    assert!(listed(&board.look().unwrap().places) == expected);
-    clean(&root);
+    let folder = made("broken");
+    git(&folder, &["init", "--quiet", "."]);
+    let one = home(&folder, "one");
+    assert!(seen(&one) == "");
+    let first = value(&one, "x\n");
+    assert!(one.put("one-1", "", &first) == Ok(()));
+    let there = format!("one-1={first}=x\n;");
+    std::fs::write(format!("{folder}/one/board/config"), "nonsense[").unwrap();
+    assert!(kept(&one) == None);
+    assert!(one.look().is_err());
+    assert!(seen(&one) == there);
+    std::fs::remove_file(format!("{folder}/one/board/HEAD")).unwrap();
+    assert!(one.look().is_err());
+    assert!(seen(&one) == there);
+    std::fs::remove_dir_all(format!("{folder}/one/board")).unwrap();
+    assert!(seen(&one) == there);
+    assert!(git(&folder, &["for-each-ref"]) == "");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Settings of git that a person may have, here in the copy itself.
+fn what_a_person_has_set() {
+    let folder = made("person");
+    let one = home(&folder, "one");
+    assert!(seen(&one) == "");
+    let copy = format!("{folder}/one/board");
+    git(&copy, &["config", "url.ssh://nowhere/.insteadOf", "/tmp/"]);
+    git(&copy, &["config", "url.ssh://nowhere/.pushInsteadOf", "/tmp/"]);
+    std::fs::create_dir_all(format!("{copy}/hooks")).unwrap();
+    std::fs::write(format!("{copy}/hooks/pre-push"), "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(format!("{copy}/hooks/pre-push"), Permissions::from_mode(0o755)).unwrap();
+    let first = value(&one, "x\n");
+    assert!(one.put("one-1", "", &first) == Ok(()));
+    assert!(seen(&one) == format!("one-1={first}=x\n;"));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 fn everybody_can_read_it() {
-    let root = make_root("public");
-    let address = format!("{root}/board.git");
-    bare_board(&address);
-    let home1 = format!("{root}/home1");
-    let home2 = format!("{root}/home2");
-    std::fs::create_dir_all(home1.as_str()).unwrap();
-    std::fs::create_dir_all(home2.as_str()).unwrap();
-    let public = "Everybody can read this board, so this machine writes nothing there. Make its repository private.";
-    let by_url = Board { address: format!("file://{address}"), home: home1 };
-    assert!(by_url.put("one", "", "value").err().unwrap() == public);
-    let by_relative = Board { address: "../board.git".to_string(), home: home2 };
-    assert!(by_relative.put("one", "", "value").err().unwrap() == public);
-    assert!(must(&address, &["for-each-ref", "refs/luci/nodes"]).is_empty());
-    clean(&root);
+    let folder = made("everybody");
+    for address in [format!("file://{folder}/board.git"), "../board.git".to_string()] {
+        let one = Board { address, home: format!("{folder}/one") };
+        assert!(one.put("one-1", "", "HEAD") == Err(public()));
+    }
+    assert!(seen(&home(&folder, "one")) == "");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A server that gives this answer to every question. Its address comes back, and the heads of the questions so far.
+fn server(answer: &'static str) -> (String, Arc<Mutex<String>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}/x.git", listener.local_addr().unwrap().port());
+    let asked = Arc::new(Mutex::new(String::new()));
+    let theirs = asked.clone();
+    std::thread::spawn_detached(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            theirs.lock().unwrap().push_str(&String::from_utf8_lossy(&head));
+            stream.write_all(format!("HTTP/1.1 {answer}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+        }
+    });
+    (address, asked)
 }
 
 fn a_board_that_asks_for_a_login() {
-    let root = make_root("login");
-    let home = format!("{root}/home");
-    std::fs::create_dir_all(home.as_str()).unwrap();
-    let helper = format!("{root}/answer.sh");
-    std::fs::write(helper.as_str(), "#!/bin/sh\nprintf answer\n").unwrap();
-    std::fs::set_permissions(helper.as_str(), Permissions::from_mode(0o755)).unwrap();
-    let marker = format!("{root}/asked");
-    let _ = must(&home, &["init", "--quiet", "."]);
-    let helper_words = format!("!touch {marker};printf \"username=answer\\npassword=answer\\n\"");
-    let _ = must(&home, &["config", "credential.helper", helper_words.as_str()]);
-    let response = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    let _ = with_server(response.as_bytes(), |port| {
-        let board = Board { address: format!("http://127.0.0.1:{port}/x.git"), home: home.clone() };
-        assert!(board.look().is_err());
-    });
-    let copy = format!("{home}/board");
-    let _ = must(&copy, &["config", "core.askPass", helper.as_str()]);
-    std::fs::write(format!("{home}/text"), "hello\n").unwrap();
-    let _ = std::fs::remove_file(marker.as_str());
-    let requests = with_server(response.as_bytes(), |port| {
-        let board = Board { address: format!("http://127.0.0.1:{port}/x.git"), home: home.clone() };
-        let value = board.value("text").unwrap();
-        let error = board.put("one", "", &value).err().unwrap();
-        assert!(error.contains("could not read Username"));
-        assert!(error.ends_with(". Its login isn't taken there"));
-    });
-    assert!(!std::path::Path::new(marker.as_str()).exists());
-    assert!(requests.iter().any(|request| request.contains("git-upload-pack")));
-    assert!(requests.iter().any(|request| request.contains("git-receive-pack")));
-    assert!(requests.iter().all(|request| !request.contains("Authorization:")));
-    clean(&root);
+    let folder = made("login");
+    let (address, asked) = server("401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"x\"");
+    let one = Board { address, home: format!("{folder}/one") };
+    git(&one.home, &["init", "--quiet", "."]);
+    let error = one.look().err().unwrap();
+    assert!(error.starts_with("git: fatal: could not read Username for 'http://127.0.0.1:"));
+    assert!(error.ends_with(". Its login isn't taken there"));
+    git(&one.home, &["config", "credential.helper", &format!("!touch {folder}/helped; echo username=x; echo password=x")]);
+    git(&format!("{}/board", one.home), &["config", "core.askPass", "true"]);
+    let first = value(&one, "x\n");
+    let error = one.put("one-1", "", &first).err().unwrap();
+    assert!(error.contains("could not read Username"));
+    assert!(error.ends_with(". Its login isn't taken there"));
+    assert!(!std::path::Path::new(&format!("{folder}/helped")).exists());
+    let asked = asked.lock().unwrap();
+    assert!(asked.contains("service=git-receive-pack"));
+    assert!(!asked.contains("Authorization:"));
+    std::fs::remove_dir_all(&folder).unwrap();
 }
 
 fn a_board_that_tells_the_time() {
-    let root = make_root("time");
-    let home = format!("{root}/home");
-    std::fs::create_dir_all(home.as_str()).unwrap();
-    let response = "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 11:36:01 GMT\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-    let requests = with_server(response.as_bytes(), |port| {
-        let board = Board { address: format!("http://127.0.0.1:{port}/x.git"), home: home.clone() };
-        let look = board.look().unwrap();
-        assert!(look.places.is_empty());
-        assert!(look.time == Some(1798025761));
-        let public = "Everybody can read this board, so this machine writes nothing there. Make its repository private.";
-        assert!(board.put("one", "", "value").err().unwrap() == public);
-    });
-    assert!(!requests.iter().any(|line| line.contains("git-receive-pack")));
-    clean(&root);
+    let folder = made("time");
+    let (address, asked) = server("200 OK\r\nDate: Wed, 23 Dec 2026 11:36:01 GMT\r\nContent-Type: text/plain");
+    let one = Board { address, home: format!("{folder}/one") };
+    let look = one.look().unwrap();
+    assert!(look.places.is_empty());
+    assert!(look.time == Some(1798025761));
+    assert!(one.put("one-1", "", "HEAD") == Err(public()));
+    assert!(!asked.lock().unwrap().contains("git-receive-pack"));
+    std::fs::remove_dir_all(&folder).unwrap();
 }

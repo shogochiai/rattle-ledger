@@ -2,19 +2,19 @@
 from rattle-std 2bbe57c6f6b1b8c277abdab7102b54e1f1aa68a5b536a2f4fca13281f1dbd4ae process base64 dates json shake mldsa
 lib machine
 lib board
-lib claim board
+lib claim
 lib page shake
 lib texts json machine
 lib answer dates machine board texts
+lib packet base64 json shake mldsa machine board texts
 lib home base64 mldsa machine texts
+lib git process dates
 test t_machine machine
 test t_board board
-test t_claim board claim
+test t_claim claim
 test t_page page
 test t_texts json machine texts
-lib git process dates
-test t_git process git
 test t_answer machine board texts answer
-test t_home base64 mldsa machine texts home
-lib packet base64 json shake mldsa machine board texts
 test t_packet shake mldsa machine texts packet
+test t_home base64 mldsa machine texts home
+test t_git process git

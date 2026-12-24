@@ -1,0 +1,730 @@
+//! Starting programs with their surroundings set, on top of `linux`.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::ffi::OsString;
+use std::fs::OpenOptions;
+use std::io::{PipeReader, PipeWriter, Read};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::time::Instant;
+
+/// Which files a program and everything it starts may read and change. A path is a file or a folder,
+/// and a relative path is meant from the program's folder. It fences files only: the network stays open;
+/// sockets stay open, also those that are files; signals to other processes stay open; descriptors that
+/// the program is given stay open; and whether another file is there, with its size, mode, owner and
+/// times, stays visible. Mode, owner and times can even be changed, if the program's user may.
+pub struct Fence {
+    pub reads: Vec<String>,
+    pub changes: Vec<String>,
+}
+
+/// A program to start: its words, the folder it works in, its NAME=VALUE names, and its fence if any.
+pub struct Program {
+    pub words: Vec<String>,
+    pub folder: String,
+    pub names: Vec<String>,
+    pub fence: Option<Fence>,
+}
+
+/// A program started in a terminal: its number, which is also its group's, and the descriptor that says when it ended.
+pub struct Started {
+    pub number: i32,
+    pub end: OwnedFd,
+}
+
+/// How long a program may run and how much of its output is kept.
+pub struct Limits {
+    pub millis: u64,
+    pub bytes: usize,
+}
+
+/// How a program ended: by its own code, by a signal, when its time was up, or when it was no longer wanted.
+#[derive(PartialEq)]
+pub enum End {
+    Exited(u8),
+    Killed(u8),
+    TimeUp,
+    Unwanted,
+}
+
+/// A program's end, the output kept, whether more was cut, and the time and resources it used.
+pub struct Ended {
+    pub end: End,
+    pub output: Vec<u8>,
+    pub is_cut: bool,
+    pub millis: u64,
+    pub processor_millis: u64,
+    pub memory_kib: u64,
+}
+
+/// How long the next wait for a descriptor may take: at most 50 ms and the time that is left.
+pub fn next_wait(limit_millis: u64, elapsed_millis: u64) -> i32 {
+    let remaining = limit_millis.saturating_sub(elapsed_millis);
+    if remaining < 50 {
+        remaining as i32
+    } else {
+        50
+    }
+}
+
+/// The Landlock rights a listed path gives, among `asked`, for a folder or a file. A path of `changes`
+/// may do all that was asked except make devices; a path of `reads` may run, read and list; a file
+/// takes only the rights that files have.
+pub fn path_rights(in_changes: bool, is_file: bool, asked: u32) -> u32 {
+    let allowed = if in_changes {
+        asked & !0x40 & !0x800
+    } else {
+        0xd
+    };
+    if is_file {
+        allowed & 0xc007
+    } else {
+        allowed
+    }
+}
+
+/// Asks Landlock for a ruleset with the rights the kernel knows: first 0xffff, then 0x7fff after 22
+/// (EINVAL). It gives the ruleset's descriptor and the rights asked for, or why there can be no fence.
+pub fn create_ruleset<F: Fn(&[u8; 8]) -> isize>(create: F) -> Result<(i32, u32), String> {
+    let wide = 0xffffu64.to_le_bytes();
+    let first = create(&wide);
+    if first >= 0 {
+        return Ok((first as i32, 0xffff));
+    }
+    let error = failure_of(first);
+    if error == 22 {
+        let narrow = 0x7fffu64.to_le_bytes();
+        let second = create(&narrow);
+        if second >= 0 {
+            return Ok((second as i32, 0x7fff));
+        }
+        let again = failure_of(second);
+        if again == 22 {
+            return Err("landlock: kernel before 6.2".to_string());
+        }
+        return Err(format!("landlock_create_ruleset: {again}"));
+    }
+    if error == 38 {
+        return Err("landlock: no Landlock (ENOSYS 38)".to_string());
+    }
+    Err(format!("landlock_create_ruleset: {error}"))
+}
+
+/// How many bytes of an incoming chunk are kept, from the start, under a cap.
+pub fn kept_count(cap: usize, held: usize, incoming: usize) -> usize {
+    let room = cap.saturating_sub(held);
+    if incoming < room {
+        incoming
+    } else {
+        room
+    }
+}
+
+/// The number of bytes a read answer gives, or 0 for an end or an error.
+pub fn read_count(answer: isize) -> usize {
+    if answer > 0 {
+        answer as usize
+    } else {
+        0
+    }
+}
+
+/// Whether more of the pipe should be read after the end: its descriptor is open and under 1 MiB was read.
+pub fn drain_more(descriptor: i32, drained: usize) -> bool {
+    descriptor >= 0 && drained < 1_048_576
+}
+
+/// A program's processor milliseconds from its user and system microseconds.
+pub fn processor_millis(user_micros: u64, system_micros: u64) -> u64 {
+    user_micros.saturating_add(system_micros) / 1000
+}
+
+fn end_from(ended: &linux::Ended) -> End {
+    match ended.end {
+        linux::End::Exited(code) => End::Exited(code),
+        linux::End::Killed(signal) => End::Killed(signal),
+    }
+}
+
+fn end_chosen(chosen: &Option<End>, waited: &linux::Ended) -> End {
+    match chosen {
+        Some(End::Exited(code)) => End::Exited(*code),
+        Some(End::Killed(signal)) => End::Killed(*signal),
+        Some(End::TimeUp) => End::TimeUp,
+        Some(End::Unwanted) => End::Unwanted,
+        None => end_from(waited),
+    }
+}
+
+/// What `run` answers from what `wait` gave: the end it chose, or the waited end, with its counts.
+pub fn ended_from(
+    chosen: Option<End>,
+    waited: Result<linux::Ended, i32>,
+    output: Vec<u8>,
+    is_cut: bool,
+    millis: u64,
+) -> Result<Ended, String> {
+    match waited {
+        Ok(waited) => {
+            let end = end_chosen(&chosen, &waited);
+            Ok(Ended {
+                end,
+                output,
+                is_cut,
+                millis,
+                processor_millis: processor_millis(waited.user_micros, waited.system_micros),
+                // The child begins as a copy of this process, so its most memory is never much below this process's at the start.
+                memory_kib: waited.memory_kib,
+            })
+        }
+        Err(error) => {
+            drop(output);
+            Err(format!("wait: {error}"))
+        }
+    }
+}
+
+fn keep_output(output: &mut Vec<u8>, is_cut: &mut bool, buffer: &[u8], count: usize, cap: usize) {
+    let keep = kept_count(cap, output.len(), count);
+    for byte in buffer.iter().take(keep) {
+        output.push(*byte);
+    }
+    if keep < count {
+        *is_cut = true;
+    }
+}
+
+/// Whether the program should stop now: an end seen first, then its time, then whether it is wanted.
+pub fn stop_of(ended: bool, elapsed_millis: u64, limit_millis: u64, is_wanted: bool) -> Option<Option<End>> {
+    if ended {
+        Some(None)
+    } else if elapsed_millis >= limit_millis {
+        Some(Some(End::TimeUp))
+    } else if !is_wanted {
+        Some(Some(End::Unwanted))
+    } else {
+        None
+    }
+}
+
+fn read_once(fd: i32, buffer: &mut [u8], output: &mut Vec<u8>, is_cut: &mut bool, cap: usize) -> usize {
+    let count = read_count(std::os::linux::read(fd as u32, buffer));
+    keep_output(output, is_cut, buffer, count, cap);
+    count
+}
+
+fn take_ready(
+    readable: bool,
+    reader_fd: i32,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+    is_cut: &mut bool,
+    cap: usize,
+) -> i32 {
+    if readable {
+        if read_once(reader_fd, buffer, output, is_cut, cap) == 0 {
+            return -1;
+        }
+    }
+    reader_fd
+}
+
+fn watch<F: Fn() -> bool>(
+    pidfd: i32,
+    mut reader_fd: i32,
+    beginning: Instant,
+    limits: &Limits,
+    is_wanted: F,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+    is_cut: &mut bool,
+) -> (Option<End>, i32) {
+    let mut stop: Option<Option<End>> = None;
+    loop {
+        let elapsed = beginning.elapsed().as_millis() as u64;
+        let wait_for = next_wait(limits.millis, elapsed);
+        let (readable, ended) = linux::ready(reader_fd, pidfd, wait_for);
+        reader_fd = take_ready(readable, reader_fd, buffer, output, is_cut, limits.bytes);
+        let elapsed = beginning.elapsed().as_millis() as u64;
+        stop = stop_of(ended, elapsed, limits.millis, is_wanted());
+        if stop.is_some() {
+            break;
+        }
+    }
+    (stop.unwrap_or(None), reader_fd)
+}
+
+fn drain_step(
+    descriptor: i32,
+    drained: usize,
+    buffer: &mut [u8],
+    output: &mut Vec<u8>,
+    is_cut: &mut bool,
+    cap: usize,
+) -> Option<usize> {
+    if !drain_more(descriptor, drained) {
+        return None;
+    }
+    let (readable, _) = linux::ready(descriptor, -1, 0);
+    if !readable {
+        return None;
+    }
+    let count = read_once(descriptor, buffer, output, is_cut, cap);
+    if count == 0 {
+        return None;
+    }
+    Some(drained.saturating_add(count))
+}
+
+/// Reads what is ready in the pipe after the end, without waiting, at most 1 MiB.
+pub fn drain_pipe(descriptor: i32, buffer: &mut [u8], output: &mut Vec<u8>, is_cut: &mut bool, cap: usize) {
+    let mut drained = 0usize;
+    loop {
+        if let Some(more) = drain_step(descriptor, drained, buffer, output, is_cut, cap) {
+            drained = more;
+        } else {
+            break;
+        }
+    }
+}
+
+/// Runs a program to its end under `limits`, stopping when `is_wanted` says no, and gives how it ended and
+/// what it used.
+pub fn run<F: Fn() -> bool>(program: &Program, limits: &Limits, is_wanted: F) -> Result<Ended, String> {
+    let (reader, writer) = match std::io::pipe() {
+        Ok(pair) => pair,
+        Err(error) => return Err(format!("pipe: {error}")),
+    };
+    let child = start(program, &writer)?;
+    run_started(child, reader, writer, limits, is_wanted)
+}
+
+/// Finishes a program that `start` already started, reading its output on `reader` and writing it on `writer`
+/// until it ends, its time is up, or `is_wanted` says no.
+pub fn run_started<F: Fn() -> bool>(
+    child: i32,
+    reader: PipeReader,
+    writer: PipeWriter,
+    limits: &Limits,
+    is_wanted: F,
+) -> Result<Ended, String> {
+    let pidfd = watched(child)?;
+    let beginning = Instant::now();
+    drop(writer);
+    let mut output: Vec<u8> = Vec::new();
+    let mut is_cut = false;
+    let mut buffer = [0u8; 65536];
+    let (chosen, reader_fd) = watch(
+        pidfd.as_raw_fd() as i32,
+        reader.as_raw_fd() as i32,
+        beginning,
+        limits,
+        is_wanted,
+        &mut buffer,
+        &mut output,
+        &mut is_cut,
+    );
+    let millis = beginning.elapsed().as_millis() as u64;
+    let _ = linux::kill_group(child, 9);
+    drain_pipe(reader_fd, &mut buffer, &mut output, &mut is_cut, limits.bytes);
+    let result = ended_from(chosen, linux::wait(child), output, is_cut, millis);
+    result
+}
+
+/// The descriptor that says when this child has ended. If Linux gives none, nobody could wait for the child with a limit,
+/// so its group is ended.
+fn watched(child: i32) -> Result<OwnedFd, String> {
+    let answer = std::os::linux::pidfd_open(child as u32, 0);
+    if answer < 0 {
+        let _ = linux::kill_group(child, 9);
+        let _ = linux::wait(child);
+        return Err(format!("pidfd_open: {}", failure_of(answer)));
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(answer as i32) })
+}
+
+/// The names of this process that are UTF-8, each as NAME=VALUE.
+pub fn own_names() -> Vec<String> {
+    std::env::vars_os().filter_map(|(name, value)| name_text(name, value)).collect()
+}
+
+/// The NAME=VALUE text of one name and value, or nothing if either isn't UTF-8.
+pub fn name_text(name: OsString, value: OsString) -> Option<String> {
+    let name = name.into_string().ok()?;
+    let value = value.into_string().ok()?;
+    Some(format!("{name}={value}"))
+}
+
+/// The path a program word resolves to: itself if it has a slash, or the first runnable file in PATH.
+pub fn program_path(word: &str, folder: &str, names: &[String]) -> Result<String, String> {
+    if word.contains('/') {
+        return Ok(word.to_string());
+    }
+    let Some(path_list) = path_text(names) else {
+        return Err(format!("program {word}: no PATH"));
+    };
+    let found = path_list.split(':').find(|entry| {
+        let candidate = under(entry, word);
+        runnable(&candidate, folder)
+    });
+    found.map(|entry| under(entry, word)).ok_or_else(|| format!("program not found: {word}"))
+}
+
+/// PATH's value among the names, if there is one.
+pub fn path_text<'a>(names: &'a [String]) -> Option<&'a str> {
+    names.iter().find_map(|name| name.strip_prefix("PATH="))
+}
+
+fn under(folder: &str, name: &str) -> String {
+    if folder.is_empty() {
+        name.to_string()
+    } else {
+        format!("{folder}/{name}")
+    }
+}
+
+fn runnable(candidate: &str, folder: &str) -> bool {
+    let looked = if candidate.starts_with('/') {
+        candidate.to_string()
+    } else {
+        under(folder, candidate)
+    };
+    let Ok(metadata) = std::fs::metadata(looked.as_str()) else {
+        return false;
+    };
+    metadata.is_file() && (metadata.permissions().mode() & 0o111) != 0
+}
+
+/// An answer of Linux as 0 for success or its positive error's number.
+pub fn failure_of(answer: isize) -> i32 {
+    if answer < 0 {
+        0i32.saturating_sub(answer as i32)
+    } else {
+        0
+    }
+}
+
+/// The answer of the getppid step: 0 when it is the number from before, or 3 otherwise.
+pub fn parent_failure(seen: isize, expected: i32) -> i32 {
+    if seen == expected as isize {
+        0
+    } else {
+        3
+    }
+}
+
+/// The number, from 0, of the first step whose answer isn't 0, and that answer.
+pub fn first_failure(answers: &[i32]) -> Option<(usize, i32)> {
+    let mut at = 0usize;
+    for answer in answers {
+        if *answer != 0 {
+            return Some((at, *answer));
+        }
+        at = at.saturating_add(1);
+    }
+    None
+}
+
+/// The name of the child step with this number.
+pub fn step_name(step: usize) -> &'static str {
+    let names = [
+        "setsid",
+        "take_terminal",
+        "die_with_parent",
+        "getppid",
+        "signal_as_usual",
+        "unblock_signals",
+        "fchdir",
+        "dup2",
+        "dup2",
+        "dup2",
+        "close_range_cloexec",
+        "prctl_set_no_new_privs",
+        "landlock_restrict_self",
+        "execute",
+        "unknown",
+    ];
+    match names.get(step) {
+        Some(name) => *name,
+        None => "unknown",
+    }
+}
+
+fn prepared_program(program: &Program) -> Result<(String, linux::Words, linux::Words), String> {
+    let word = match program.words.first() {
+        Some(word) => word,
+        None => return Err("program has no word".to_string()),
+    };
+    let names = match linux::Words::of(&program.names) {
+        Some(words) => words,
+        None => return Err(format!("program {word}: a name has a zero")),
+    };
+    let path = program_path(word, &program.folder, &program.names)?;
+    let texts: Vec<String> = std::iter::once(path.clone())
+        .chain(program.words.iter().skip(1).cloned())
+        .collect();
+    let words = match linux::Words::of(&texts) {
+        Some(words) => words,
+        None => return Err(format!("program {word}: a text has a zero")),
+    };
+    Ok((path, words, names))
+}
+
+fn open_folder(folder: &str) -> Result<std::fs::File, String> {
+    match OpenOptions::new().read(true).custom_flags(0x210000).open(folder) {
+        Ok(file) => Ok(file),
+        Err(error) => Err(format!("folder {folder}: {error}")),
+    }
+}
+
+fn report_pipe() -> Result<(PipeReader, PipeWriter), String> {
+    match std::io::pipe() {
+        Ok(pair) => Ok(pair),
+        Err(error) => Err(format!("pipe: {error}")),
+    }
+}
+
+fn prepare(program: &Program) -> Result<(String, linux::Words, linux::Words, std::fs::File, PipeReader, PipeWriter, Option<OwnedFd>), String> {
+    let (path, words, names) = prepared_program(program)?;
+    let folder_file = open_folder(program.folder.as_str())?;
+    let (report_reader, report_writer) = report_pipe()?;
+    let ruleset = prepared_fence(program, &path)?;
+    Ok((path, words, names, folder_file, report_reader, report_writer, ruleset))
+}
+
+fn wait_report(child: i32, mut report_reader: PipeReader, path: &str) -> Result<i32, String> {
+    let mut report: Vec<u8> = Vec::new();
+    let _ = report_reader.read_to_end(&mut report);
+    match failure_message(&report, path) {
+        Some(error) => {
+            let _ = linux::wait(child);
+            Err(error)
+        }
+        None => Ok(child),
+    }
+}
+
+/// Starts a program with its output and errors in `output`, giving its number or why it didn't start. The caller
+/// has to wait for it with `linux::wait`.
+pub fn start(program: &Program, output: &PipeWriter) -> Result<i32, String> {
+    let (path, words, names, folder_file, report_reader, report_writer, ruleset) = prepare(program)?;
+    let null_file = match OpenOptions::new().read(true).open("/dev/null") {
+        Ok(file) => file,
+        Err(error) => return Err(format!("open /dev/null: {error}")),
+    };
+    let parent = std::process::id() as i32;
+    let report_fd = report_writer.as_raw_fd() as u32;
+    let null_fd = null_file.as_raw_fd() as u32;
+    let output_fd = output.as_raw_fd() as u32;
+    let folder_fd = folder_file.as_raw_fd() as u32;
+    let fence = ruleset.as_ref().map(|it| it.as_raw_fd() as u32);
+    let _ = linux::signal_as_usual(17);
+    let child_result = linux::start(|| {
+        run_child(&words, &names, report_fd, null_fd, output_fd, folder_fd, parent, fence, None)
+    });
+    let child = match child_result {
+        Ok(child) => child,
+        Err(error) => return Err(format!("fork: {error}")),
+    };
+    drop(report_writer);
+    wait_report(child, report_reader, &path)
+}
+
+/// Starts a program in the terminal whose number `terminal` is, whose other end this process holds unlocked. The
+/// program's descriptors 0, 1 and 2 are `/dev/pts/NUMBER`, which is also the terminal of its session, so it can open
+/// `/dev/tty`. `Started.number` is the program's number and that of its group; `Started.end` is ready when the program
+/// has ended, while its number is still its own, so kill what is left of its group first and then call `linux::wait`,
+/// which frees the number.
+pub fn start_in_terminal(program: &Program, terminal: u32) -> Result<Started, String> {
+    let (path, words, names, folder_file, report_reader, report_writer, ruleset) = prepare(program)?;
+    let terminal_path = format!("/dev/pts/{terminal}");
+    let terminal_file = match OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(0x100)
+        .open(terminal_path.as_str())
+    {
+        Ok(file) => file,
+        Err(error) => return Err(format!("terminal {terminal_path}: {error}")),
+    };
+    let parent = std::process::id() as i32;
+    let report_fd = report_writer.as_raw_fd() as u32;
+    let terminal_fd = terminal_file.as_raw_fd() as u32;
+    let folder_fd = folder_file.as_raw_fd() as u32;
+    let fence = ruleset.as_ref().map(|it| it.as_raw_fd() as u32);
+    let _ = linux::signal_as_usual(17);
+    let child_result = linux::start(|| {
+        run_child(&words, &names, report_fd, terminal_fd, terminal_fd, folder_fd, parent, fence, Some(terminal_fd))
+    });
+    drop(terminal_file);
+    let child = match child_result {
+        Ok(child) => child,
+        Err(error) => return Err(format!("fork: {error}")),
+    };
+    drop(report_writer);
+    let child = wait_report(child, report_reader, &path)?;
+    watched(child).map(|end| Started { number: child, end })
+}
+
+fn at_folder(folder: &str, path: &str) -> String {
+    if path.starts_with('/') {
+        path.to_string()
+    } else {
+        under(folder, path)
+    }
+}
+
+fn rule_bytes(rights: u32, descriptor: u32) -> [u8; 12] {
+    let [r0, r1, r2, r3, r4, r5, r6, r7] = (rights as u64).to_le_bytes();
+    let [d0, d1, d2, d3] = descriptor.to_le_bytes();
+    [r0, r1, r2, r3, r4, r5, r6, r7, d0, d1, d2, d3]
+}
+
+fn is_below(own: &std::path::PathBuf, folder: &str, listed: &str) -> bool {
+    let base = at_folder(folder, listed);
+    own.as_path().starts_with(base.as_str())
+}
+
+fn inside_fence(own: &str, folder: &str, fence: &Fence) -> bool {
+    let own_path = std::path::PathBuf::from(own);
+    fence.reads.iter().any(|listed| is_below(&own_path, folder, listed))
+        || fence.changes.iter().any(|listed| is_below(&own_path, folder, listed))
+}
+
+fn add_paths(ruleset: u32, asked: u32, folder: &str, paths: &[String], changes: bool) -> Result<(), String> {
+    for path in paths {
+        let location = at_folder(folder, path);
+        let file = match OpenOptions::new().read(true).custom_flags(0x200000).open(location.as_str()) {
+            Ok(file) => file,
+            Err(error) => return Err(format!("fence path {path}: {error}")),
+        };
+        let is_file = match file.metadata() {
+            Ok(metadata) => !metadata.is_dir(),
+            Err(error) => return Err(format!("fence path {path}: {error}")),
+        };
+        let rights = path_rights(changes, is_file, asked);
+        let descriptor = file.as_raw_fd() as u32;
+        let rule = rule_bytes(rights, descriptor);
+        let answer = std::os::linux::landlock_add_rule_path_beneath(ruleset, 1, Some(&rule), 0);
+        if answer < 0 {
+            return Err(format!("fence path {path}: landlock_add_rule_path_beneath {}", failure_of(answer)));
+        }
+        drop(file);
+    }
+    Ok(())
+}
+
+fn prepare_fence(fence: &Fence, folder: &str) -> Result<OwnedFd, String> {
+    let (ruleset, asked) = create_ruleset(|bytes: &[u8; 8]| {
+        std::os::linux::landlock_create_ruleset(Some(bytes.as_slice()), 8, 0)
+    })?;
+    // It closes itself, whatever fails from here on.
+    let ruleset = unsafe { OwnedFd::from_raw_fd(ruleset as i32) };
+    add_paths(ruleset.as_raw_fd() as u32, asked, folder, &fence.reads, false)?;
+    add_paths(ruleset.as_raw_fd() as u32, asked, folder, &fence.changes, true)?;
+    Ok(ruleset)
+}
+
+fn prepared_fence(program: &Program, path: &str) -> Result<Option<OwnedFd>, String> {
+    let Some(fence) = &program.fence else {
+        return Ok(None);
+    };
+    let own = at_folder(&program.folder, path);
+    if !inside_fence(&own, &program.folder, fence) {
+        return Err(format!("fence: program {path} is not under a listed path: 13 (EACCES)"));
+    }
+    match prepare_fence(fence, &program.folder) {
+        Ok(ruleset) => Ok(Some(ruleset)),
+        Err(error) => Err(error),
+    }
+}
+
+fn failure_message(report: &[u8], path: &str) -> Option<String> {
+    match report {
+        [] => None,
+        bytes => {
+            let step = bytes.first().copied().unwrap_or(0) as usize;
+            let error = bytes.get(1).copied().unwrap_or(0) as i32;
+            Some(format!("{} failed for program {}: {}", step_name(step), path, error))
+        }
+    }
+}
+
+fn run_child(
+    words: &linux::Words,
+    names: &linux::Words,
+    report: u32,
+    input: u32,
+    output: u32,
+    folder: u32,
+    parent: i32,
+    ruleset: Option<u32>,
+    terminal: Option<u32>,
+) -> ! {
+    let (fence_first, fence_second) = match ruleset {
+        Some(fd) => (
+            failure_of(std::os::linux::prctl_set_no_new_privs(38, 1, 0, 0, 0)),
+            failure_of(std::os::linux::landlock_restrict_self(fd, 0)),
+        ),
+        None => (0, 0),
+    };
+    let answers = [
+        failure_of(std::os::linux::setsid()),
+        match terminal {
+            Some(stream) => linux::take_terminal(stream as i32),
+            None => 0,
+        },
+        linux::die_with_parent(9),
+        parent_failure(std::os::linux::getppid(), parent),
+        linux::signal_as_usual(13),
+        linux::unblock_signals(),
+        failure_of(std::os::linux::fchdir(folder)),
+        failure_of(unsafe { std::os::linux::dup2(input, 0) }),
+        failure_of(unsafe { std::os::linux::dup2(output, 1) }),
+        failure_of(unsafe { std::os::linux::dup2(output, 2) }),
+        failure_of(std::os::linux::close_range_cloexec(3, 0xffff_ffff, 4)),
+        fence_first,
+        fence_second,
+    ];
+    let (step, error) = first_failure(&answers).unwrap_or_else(|| {
+        (13usize, linux::execute(words, names))
+    });
+    let bytes = [step as u8, error as u8];
+    std::os::linux::write(report, &bytes);
+    std::os::linux::exit_group(127);
+}
+
+/// Ends all children of this process with the signal 9 and waits for them, again and again until it has none that it can
+/// end. After `linux::adopt_orphans` that is all that this process has started and all that those have started, also what
+/// has a session or a group of its own: what a child leaves behind is a child of this process, and ends in the next round.
+/// Not for a process in which another thread waits for a child of its own.
+pub fn end_children() {
+    std::iter::repeat_with(end_each_child).take_while(|count| *count > 0).for_each(drop);
+}
+
+/// Ends the children that this process has now, and says how many it reached.
+fn end_each_child() -> usize {
+    children().into_iter().filter(|child| linux::kill(*child, 9) == 0).map(linux::wait).count()
+}
+
+/// The numbers of this process's children.
+fn children() -> Vec<i32> {
+    let own = std::os::linux::getpid() as i32;
+    let all = std::fs::read_dir("/proc").map(|all| {
+        let names = all.filter_map(|entry| entry.ok()).map(|entry| entry.file_name().to_string_lossy().to_string());
+        names.filter(|name| parent_of(name) == Some(own)).filter_map(|name| name.parse().ok()).collect()
+    });
+    all.unwrap_or(Vec::new())
+}
+
+fn parent_of(name: &str) -> Option<i32> {
+    std::fs::read(format!("/proc/{name}/stat")).ok().and_then(|stat| parent_in(&stat))
+}
+
+/// The number of a process's parent, from what /proc/NUMBER/stat says of it: NUMBER (NAME) STATE PARENT, and more. The
+/// name can have anything in it, also a parenthesis, and bytes that aren't UTF-8.
+pub fn parent_in(stat: &[u8]) -> Option<i32> {
+    let text = String::from_utf8_lossy(stat);
+    text.rsplit_once(')').and_then(|(_, rest)| rest.split_whitespace().nth(1)).and_then(|word| word.parse().ok())
+}

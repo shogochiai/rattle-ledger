@@ -1,10 +1,11 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-use page::{Asked, Question, ask, asked, reply, serve, written};
+use page::{Asked, Question, asked, reply, serve, written};
 use std::cell::Cell;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::thread;
+use std::os::fd::OwnedFd;
+use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
 
 fn main() {
@@ -16,291 +17,285 @@ fn main() {
     a_question_comes_in_parts();
     much_behind_the_head();
     a_client_that_leaves_early();
+    a_stranger_is_let_go();
     nobody_holds_the_page();
-    nobody_answers();
+    a_question_shares_the_time();
+    the_write_keeps_the_time_left();
+    the_page_swallows_errors();
+    the_stream_is_closed();
 }
 
-fn page_text() -> String {
-    "all is well\n".to_string()
-}
-
-fn whole(method: &str, path: &str, key: &str) -> Asked {
-    Asked::Whole(Question {
-        method: method.to_string(),
-        path: path.to_string(),
-        key: key.to_string(),
-    })
-}
-
-/// METHOD|PATH|KEY, part, or refused STATUS.
-fn described(state: &Asked) -> String {
-    match state {
+/// `METHOD|PATH|KEY`, `part` or `refused STATUS`.
+fn told(bytes: &[u8]) -> String {
+    match asked(bytes) {
         Asked::Part => "part".to_string(),
-        Asked::Whole(question) => format!("{}|{}|{}", question.method, question.path, question.key),
+        Asked::Whole(it) => format!("{}|{}|{}", it.method, it.path, it.key),
         Asked::Refused(status) => format!("refused {status}"),
     }
 }
 
-fn ok_page() -> &'static str {
-    "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 12\r\n\r\nall is well\n"
+/// An answer as it goes over the connection. `more` are the lines before that of the length.
+fn answer(status: &str, more: &str, text: &str) -> String {
+    let same = "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\n";
+    format!("HTTP/1.1 {status}\r\n{same}{more}Content-Length: {}\r\n\r\n{text}", text.len())
 }
 
-fn listen() -> (TcpListener, u16) {
-    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-    let port = listener.local_addr().unwrap().port();
-    (listener, port)
-}
-
-fn read_all(stream: &mut TcpStream) -> String {
-    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
-    let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).unwrap();
-    String::from_utf8_lossy(bytes.as_slice()).to_string()
-}
-
-fn reply_counted(state: &Asked, key: &str, made: &Cell<u32>) -> Vec<u8> {
-    reply(state, key, || {
-        made.set(made.get().saturating_add(1));
-        "all is well\n".to_string()
-    })
+fn all_is_well() -> String {
+    answer("200 OK", "", "all is well\n")
 }
 
 fn what_is_asked() {
-    let request = b"GET / HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nAuthorization: Bearer abc\r\n\r\n";
-    assert!(described(&asked(request)) == "GET|/|abc");
-    let behind =
-        b"POST /a?b HTTP/1.0\r\n\r\nGET / HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n";
-    assert!(described(&asked(behind)) == "POST|/a?b|");
-    let cases: [(&str, &str); 12] = [
+    assert!(told(b"GET / HTTP/1.1\r\nHost: x\r\nAccept: */*\r\nAuthorization: Bearer abc\r\n\r\n") == "GET|/|abc");
+    assert!(told(b"POST /a?b HTTP/1.0\r\n\r\nGET / HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n") == "POST|/a?b|");
+    for (lines, key) in [
         ("authorization:Bearer abc", "abc"),
-        ("AUTHORIZATION: \t Bearer a b ", "a b"),
+        ("AUTHORIZATION: \t bEARER a b ", "a b"),
         ("Authorization: Bearer a:b", "a:b"),
-        ("AuThOrIzAtIoN: Bearer abc", "abc"),
-        ("Authorization: bearer abc", ""),
         ("Authorization: Basic abc", ""),
+        ("Authorization: Bearerabc", ""),
+        ("Authorization: Bearer", ""),
         ("Authorization", ""),
         ("no colon here\r\nAuthorization: Bearer abc", "abc"),
         ("X-Authorization: Bearer abc", ""),
         ("Authorization: Bearer one\r\nAuthorization: Bearer two", "one"),
         ("Authorization: Basic x\r\nAuthorization: Bearer two", ""),
-        ("Authorization: Basic x\r\nAuthorization: Bearer two\r\nX: y", ""),
-    ];
-    for (line, expected) in cases {
-        let request = format!("GET / HTTP/1.1\r\n{line}\r\n\r\n");
-        assert!(described(&asked(request.as_bytes())) == format!("GET|/|{expected}"));
+    ] {
+        assert!(told(format!("GET / HTTP/1.1\r\n{lines}\r\n\r\n").as_bytes()) == format!("GET|/|{key}"));
     }
-    assert!(described(&asked(b"GET / HTTP/1.1\r\nAuthorization: Basic abc\r\n\r\n")) == "GET|/|");
-    assert!(described(&asked(b"GET / HTTP/1.1\r\nnot a header\r\nAuthorization: Bearer abc\r\n\r\n")) == "GET|/|abc");
 }
 
 fn what_is_no_question() {
-    assert!(described(&asked(b"")) == "part");
-    assert!(described(&asked(b"GET / HTTP/1.1\r\nHost: x\r\n")) == "part");
-    assert!(described(&asked(b"GET / HTTP/1.1\n\n")) == "part");
-    let exact = vec![b'x'; 16384];
-    assert!(described(&asked(&exact)) == "part");
-    let too_many = vec![b'x'; 16385];
-    assert!(described(&asked(&too_many)) == "refused 431");
-    let bad: [&[u8]; 7] = [
-        &b"\r\n\r\n"[..],
-        &b"GET /\r\n\r\n"[..],
-        &b"GET  / HTTP/1.1\r\n\r\n"[..],
-        &b"GET / HTTP/2\r\n\r\n"[..],
-        &b"GET / HTTP/1.1 x\r\n\r\n"[..],
-        &b"GET  HTTP/1.1\r\n\r\n"[..],
-        &b" / HTTP/1.1\r\n\r\n"[..],
-    ];
-    for line in bad {
-        assert!(described(&asked(line)) == "refused 400");
+    for part in ["", "GET / HTTP/1.1\r\nHost: x\r\n", "GET / HTTP/1.1\n\n", &"x".repeat(16384)] {
+        assert!(told(part.as_bytes()) == "part");
     }
-    assert!(described(&asked(b"GET /\xff HTTP/1.1\r\n\r\n")) == "GET|/\u{FFFD}|");
-    let letters = vec![b'a'; 16384];
-    let prefix: &[u8] = b"GET /";
-    let suffix: &[u8] = b" HTTP/1.1\r\n\r\n";
-    let mut request = Vec::new();
-    request.extend_from_bytes(prefix);
-    request.extend_from_bytes(&letters);
-    request.extend_from_bytes(suffix);
-    let mut path = String::from("/");
-    for _ in 0..16384 {
-        path.push('a');
+    assert!(told("x".repeat(16385).as_bytes()) == "refused 431");
+    for first in ["", "GET /", "GET  / HTTP/1.1", "GET / HTTP/2", "GET / HTTP/1.1 x", "GET  HTTP/1.1", " / HTTP/1.1"] {
+        assert!(told(format!("{first}\r\n\r\n").as_bytes()) == "refused 400");
     }
-    assert!(described(&asked(request.as_slice())) == format!("GET|{path}|"));
+    assert!(told(b"GET /\xff HTTP/1.1\r\n\r\n") == "GET|/\u{fffd}|");
+    let path = "a".repeat(16384);
+    assert!(told(format!("GET /{path} HTTP/1.1\r\n\r\n").as_bytes()) == format!("GET|/{path}|"));
 }
 
 fn what_is_answered() {
-    let ok = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 3\r\n\r\né\n";
-    assert!(written(200, "é\n").as_slice() == ok.as_bytes());
-    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    assert!(written(400, "").as_slice() == bad.as_bytes());
-    let unauthorized = String::from_utf8(written(401, "")).unwrap();
-    assert!(unauthorized.split("\r\n").next().unwrap_or("") == "HTTP/1.1 401 Unauthorized");
-    let missing = String::from_utf8(written(404, "")).unwrap();
-    assert!(missing.split("\r\n").next().unwrap_or("") == "HTTP/1.1 404 Not Found");
-    let large = String::from_utf8(written(431, "")).unwrap();
-    assert!(large.split("\r\n").next().unwrap_or("") == "HTTP/1.1 431 Request Header Fields Too Large");
-    let other = String::from_utf8(written(500, "")).unwrap();
-    assert!(other.split("\r\n").next().unwrap_or("") == "HTTP/1.1 500 Bad Request");
+    assert!(written(200, "é\n") == b"HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 3\r\n\r\n\xc3\xa9\n");
+    assert!(written(401, "no\n") == b"HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nWWW-Authenticate: Bearer\r\nContent-Length: 3\r\n\r\nno\n");
+    for (status, line) in [(400, "400 Bad Request"), (404, "404 Not Found"), (431, "431 Request Header Fields Too Large"), (500, "500 Bad Request")] {
+        assert!(written(status, "") == answer(line, "", "").as_bytes());
+    }
 }
 
 fn who_knows_the_key() {
-    let needed = "HTTP/1.1 401 Unauthorized\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 16\r\n\r\na key is needed\n";
-    let only = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 20\r\n\r\nthere is only GET /\n";
-    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    let too_large = "HTTP/1.1 431 Request Header Fields Too Large\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    assert!(reply(&whole("GET", "/", "abc"), "abc", page_text).as_slice() == ok_page().as_bytes());
-    assert!(reply(&whole("GET", "/", ""), "abc", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&whole("GET", "/", "ab"), "abc", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&whole("GET", "/", "abcd"), "abc", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&whole("POST", "/", "x"), "abc", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&whole("GET", "/x", "abc"), "abc", page_text).as_slice() == only.as_bytes());
-    assert!(reply(&whole("POST", "/", "abc"), "abc", page_text).as_slice() == only.as_bytes());
-    assert!(reply(&whole("GET", "", "abc"), "abc", page_text).as_slice() == only.as_bytes());
-    assert!(reply(&whole("GET", "/x", ""), "abc", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&Asked::Part, "abc", page_text).as_slice() == bad.as_bytes());
-    assert!(reply(&Asked::Refused(400), "abc", page_text).as_slice() == bad.as_bytes());
-    assert!(reply(&Asked::Refused(431), "abc", page_text).as_slice() == too_large.as_bytes());
-    assert!(reply(&whole("GET", "/", ""), "", page_text).as_slice() == needed.as_bytes());
-    assert!(reply(&whole("GET", "/", "abc"), "", page_text).as_slice() == needed.as_bytes());
+    let needed = answer("401 Unauthorized", "WWW-Authenticate: Bearer\r\n", "a key is needed\n");
+    let only = answer("404 Not Found", "", "there is only GET /\n");
     let made = Cell::new(0);
-    let _ = reply_counted(&Asked::Part, "abc", &made);
-    let _ = reply_counted(&Asked::Refused(431), "abc", &made);
-    let _ = reply_counted(&whole("GET", "/", "bad"), "abc", &made);
-    let _ = reply_counted(&whole("GET", "/x", "abc"), "abc", &made);
+    let said = |asked: &Asked, key: &str| {
+        let text = || {
+            made.set(made.get() + 1);
+            "all is well\n".to_string()
+        };
+        String::from_utf8(reply(asked, key, text)).unwrap()
+    };
+    let whole = |method: &str, path: &str, key: &str| Asked::Whole(Question { method: method.to_string(), path: path.to_string(), key: key.to_string() });
+    for key in ["", "ab", "abcd", "ABC"] {
+        assert!(said(&whole("GET", "/", key), "abc") == needed);
+    }
+    assert!(said(&whole("POST", "/x", ""), "abc") == needed);
+    assert!(said(&whole("GET", "/", ""), "") == needed);
+    assert!(said(&whole("GET", "/", "abc"), "") == needed);
+    assert!(said(&whole("GET", "/x", "abc"), "abc") == only);
+    assert!(said(&whole("POST", "/", "abc"), "abc") == only);
+    assert!(said(&Asked::Part, "abc") == answer("400 Bad Request", "", ""));
+    assert!(said(&Asked::Refused(431), "abc") == answer("431 Request Header Fields Too Large", "", ""));
+    assert!(said(&Asked::Part, "") == answer("400 Bad Request", "", ""));
+    assert!(said(&Asked::Refused(431), "") == answer("431 Request Header Fields Too Large", "", ""));
     assert!(made.get() == 0);
-    let answer = reply_counted(&whole("GET", "/", "abc"), "abc", &made);
+    assert!(said(&whole("GET", "/", "abc"), "abc") == all_is_well());
     assert!(made.get() == 1);
-    assert!(answer.as_slice() == ok_page().as_bytes());
+}
+
+/// A connection: the side of whoever asks, and the side of the page.
+fn connected() -> (TcpStream, TcpStream) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    client.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
+    (client, listener.accept().unwrap().0)
+}
+
+fn rest_of(client: &mut TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let _ = client.read_to_end(&mut bytes);
+    String::from_utf8(bytes).unwrap()
+}
+
+fn good() -> &'static str {
+    "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n"
+}
+
+/// Serves the page to a client that sends these parts one after the other and then waits for the end. An hour is longer than any test may take.
+fn served(parts: &[&str]) -> String {
+    let (mut client, server) = connected();
+    let page = std::thread::spawn(move || serve(server, 3_600_000, "abc", || "all is well\n".to_string()));
+    for part in parts {
+        client.write_all(part.as_bytes()).unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let answer = rest_of(&mut client);
+    drop(client);
+    page.join().unwrap();
+    answer
 }
 
 fn the_page_answers() {
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().unwrap();
-            serve(stream, 60_000, "abc", page_text);
-        }
-    });
-    assert!(ask(port, "abc").unwrap() == "all is well\n");
-    assert!(ask(port, "abd").unwrap() == "a key is needed\n");
-    handle.join().unwrap();
+    assert!(served(&[good()]) == all_is_well());
 }
 
 fn a_question_comes_in_parts() {
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        serve(stream, 60_000, "abc", page_text);
-    });
-    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    for part in ["GET / HT", "TP/1.1\r\nAuthorization: Bear", "er abc\r\n\r", "\n"] {
-        client.write_all(part.as_bytes()).unwrap();
-        thread::sleep(Duration::from_millis(20));
-    }
-    let answer = read_all(&mut client);
-    assert!(answer.as_str() == ok_page());
-    drop(client);
-    handle.join().unwrap();
+    assert!(served(&["GET / HT", "TP/1.1\r\nAuthorization: Bear", "er abc\r\n\r", "\n"]) == all_is_well());
+    // This one is longer than what is read at once, so it is read in parts however late the page is.
+    let long = format!("GET / HTTP/1.1\r\nX: {}\r\nAuthorization: Bearer abc\r\n\r\n", "x".repeat(9000));
+    assert!(served(&[&long]) == all_is_well());
 }
 
 fn much_behind_the_head() {
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        serve(stream, 60_000, "abc", page_text);
-    });
-    let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let mut message = Vec::new();
-    let head: &[u8] =
-        b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n";
-    message.extend_from_bytes(head);
-    let tail = vec![b'x'; 200_000];
-    message.extend_from_bytes(&tail);
-    client.write_all(message.as_slice()).unwrap();
-    let answer = read_all(&mut client);
-    assert!(answer.as_str() == ok_page());
+    assert!(served(&[good(), &"x".repeat(200_000)]) == all_is_well());
+    let trailing = "x".repeat(8_000_000);
+    let (mut client, server) = connected();
+    let page = std::thread::spawn(move || serve(server, 3_600_000, "abc", || "all is well\n".to_string()));
+    client.write_all(good().as_bytes()).unwrap();
+    client.write_all(trailing.as_bytes()).unwrap();
+    client.shutdown(Shutdown::Write).unwrap();
+    assert!(rest_of(&mut client) == all_is_well());
+    page.join().unwrap();
     drop(client);
-    handle.join().unwrap();
+    let after = format!("{}trailing bytes", good());
+    assert!(waited(&after, 100) == all_is_well());
 }
 
 fn a_client_that_leaves_early() {
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        for _ in 0..2 {
-            let (stream, _) = listener.accept().unwrap();
-            serve(stream, 60_000, "abc", page_text);
-        }
-    });
-    let bad = "HTTP/1.1 400 Bad Request\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: 0\r\n\r\n";
-    for payload in [&b""[..], &b"GET / HT"[..]] {
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        if !payload.is_empty() {
-            client.write_all(payload).unwrap();
-        }
+    for part in ["", "GET / HT"] {
+        let (mut client, server) = connected();
+        client.write_all(part.as_bytes()).unwrap();
         client.shutdown(Shutdown::Write).unwrap();
-        let answer = read_all(&mut client);
-        assert!(answer.as_str() == bad);
-        drop(client);
+        serve(server, 3_600_000, "abc", || "all is well\n".to_string());
+        assert!(rest_of(&mut client) == answer("400 Bad Request", "", ""));
     }
-    handle.join().unwrap();
+}
+
+/// The client neither says more nor ends the connection, and yet the page is free again long before the hour is over.
+fn a_stranger_is_let_go() {
+    for (question, status, more, text) in [
+        ("GET / HTTP/1.1\r\n\r\n", "401 Unauthorized", "WWW-Authenticate: Bearer\r\n", "a key is needed\n"),
+        ("GET /x HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n", "404 Not Found", "", "there is only GET /\n"),
+        ("GET\r\n\r\n", "400 Bad Request", "", ""),
+    ] {
+        let (mut client, server) = connected();
+        client.write_all(question.as_bytes()).unwrap();
+        let begun = Instant::now();
+        serve(server, 3_600_000, "abc", || "all is well\n".to_string());
+        assert!(begun.elapsed() <= Duration::from_secs(1));
+        assert!(rest_of(&mut client) == answer(status, more, text));
+    }
+}
+
+/// What a client gets that says this and then only waits, if the page has so many milliseconds for it.
+fn waited(part: &str, millis: u64) -> String {
+    let (mut client, server) = connected();
+    client.write_all(part.as_bytes()).unwrap();
+    let begun = Instant::now();
+    serve(server, millis, "abc", || "all is well\n".to_string());
+    let elapsed = begun.elapsed();
+    assert!(elapsed.as_millis() + 10 >= u128::from(millis));
+    assert!(elapsed <= Duration::from_millis(millis + 2000));
+    rest_of(&mut client)
 }
 
 fn nobody_holds_the_page() {
-    let cases: [(&[u8], &str); 3] = [
-        (&b""[..], ""),
-        (&b"GET / HT"[..], ""),
-        (&b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n"[..], ok_page()),
-    ];
-    for (payload, expected) in cases {
-        let (listener, port) = listen();
-        let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-        let (server, _) = listener.accept().unwrap();
-        if !payload.is_empty() {
-            client.write_all(payload).unwrap();
-        }
-        let started = Instant::now();
-        serve(server, 200, "abc", page_text);
-        let elapsed = started.elapsed();
-        assert!(elapsed.as_millis() >= 190);
-        let answer = read_all(&mut client);
-        assert!(answer.as_str() == expected);
-        drop(client);
+    for (part, millis) in [("", 0), ("", 100), ("GET / HT", 100), (good(), 0)] {
+        assert!(waited(part, millis) == "");
     }
+    // On a busy machine the time can be over before this one is read. Then nothing is said, and it gets more time.
+    assert!([100, 1000, 10000, 100000].iter().any(|millis| waited(good(), *millis) == all_is_well()));
 }
 
-fn nobody_answers() {
-    let (listener, port) = listen();
-    drop(listener);
-    assert!(ask(port, "abc").is_err());
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut one = [0u8; 1];
-        let _ = stream.peek(&mut one);
+/// The whole budget is shared by all reads, so a slow question can't borrow full time for each part.
+fn a_question_shares_the_time() {
+    let (mut client, server) = connected();
+    let ready = Arc::new(Barrier::new(2));
+    let gate = ready.clone();
+    let page = std::thread::spawn(move || {
+        let begun = Instant::now();
+        gate.wait();
+        serve(server, 200, "abc", || "all is well\n".to_string());
+        begun.elapsed()
     });
-    assert!(ask(port, "abc").is_err());
-    handle.join().unwrap();
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        let (stream, _) = listener.accept().unwrap();
-        let mut one = [0u8; 1];
-        let _ = stream.peek(&mut one);
+    ready.wait();
+    for (place, part) in ["GET / HTTP/1.1\r\nHost: 127.0.0.1\r\n", "Authorization: Bearer abc\r\n", "\r", "\n", ""].iter().enumerate() {
+        if place > 0 {
+            std::thread::sleep(Duration::from_millis(150));
+        }
+        let _ = client.write_all(part.as_bytes());
+    }
+    let mut bytes = Vec::new();
+    let _ = client.read_to_end(&mut bytes);
+    drop(client);
+    let elapsed = page.join().unwrap();
+    assert!(bytes.is_empty());
+    assert!(elapsed.as_millis() + 10 >= 200);
+    assert!(elapsed <= Duration::from_millis(200 + 250));
+}
+
+/// After a slow read, a write that would block only has what is left of the budget.
+fn the_write_keeps_the_time_left() {
+    let (mut client, server) = connected();
+    client.write_all(b"GET / HTTP/1.1\r\n").unwrap();
+    let big = "x".repeat(8_000_000);
+    let ready = Arc::new(Barrier::new(2));
+    let gate = ready.clone();
+    let page = std::thread::spawn(move || {
+        let begun = Instant::now();
+        gate.wait();
+        serve(server, 500, "abc", move || big.clone());
+        begun.elapsed()
     });
-    let big = String::from_utf8(vec![b'k'; 4_000_000]).unwrap();
-    assert!(ask(port, &big).is_err());
-    handle.join().unwrap();
-    let (listener, port) = listen();
-    let handle = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
-        let mut bytes = [0u8; 62];
-        stream.read_exact(&mut bytes).unwrap();
-        let expected: &[u8] =
-            b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer abc\r\n\r\n";
-        let matches = bytes.as_slice() == expected;
-        stream.write_all(b"SSH-2.0-x\r\n").unwrap();
-        matches
-    });
-    let answer = ask(port, "abc").unwrap();
-    assert!(answer == "");
-    assert!(handle.join().unwrap());
+    ready.wait();
+    std::thread::sleep(Duration::from_millis(400));
+    client.write_all(b"Authorization: Bearer abc\r\n\r\n").unwrap();
+    let elapsed = page.join().unwrap();
+    assert!(elapsed.as_millis() + 10 >= 500);
+    assert!(elapsed <= Duration::from_millis(500 + 250));
+    drop(client);
+}
+
+/// A socket that refuses the read and write is nothing came, not an error for the caller and not a wait.
+fn the_page_swallows_errors() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let owned: OwnedFd = listener.into();
+    let stream = TcpStream::from(owned);
+    let begun = Instant::now();
+    serve(stream, 5_000, "abc", || "all is well\n".to_string());
+    assert!(begun.elapsed() <= Duration::from_secs(1));
+}
+
+/// When `serve` ends the stream is closed for writing too, not only shut down on its writing side.
+fn the_stream_is_closed() {
+    let (mut client, server) = connected();
+    client.write_all(b"GET /x HTTP/1.1\r\nAuthorization: Bearer abc\r\n\r\n").unwrap();
+    serve(server, 3_600_000, "abc", || "all is well\n".to_string());
+    assert!(rest_of(&mut client) == answer("404 Not Found", "", "there is only GET /\n"));
+    client.set_write_timeout(Some(Duration::from_secs(60))).unwrap();
+    let chunk = "x".repeat(65536);
+    let mut closed = false;
+    for _ in 0..32 {
+        match client.write_all(chunk.as_bytes()) {
+            Ok(()) => (),
+            Err(why) => {
+                closed = true;
+                assert!(why.kind() == ErrorKind::BrokenPipe || why.kind() == ErrorKind::ConnectionReset || why.kind() == ErrorKind::ConnectionAborted);
+                break;
+            }
+        }
+    }
+    assert!(closed);
 }

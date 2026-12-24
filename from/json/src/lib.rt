@@ -1,0 +1,552 @@
+//! JSON read into a value and written from one, as RFC 8259 says.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::collections::BTreeSet;
+
+/// A JSON value: null, a boolean, a number as it is written, a text, a list or an object in order.
+pub enum Json {
+    Null,
+    Bool(bool),
+    Number(String),
+    Text(String),
+    List(Vec<Json>),
+    Object(Vec<(String, Json)>),
+}
+
+impl Json {
+    /// What an object has under `name`, or nothing for any other value or a name that isn't there.
+    pub fn get(&self, name: &str) -> Option<&Json> {
+        match self {
+            Json::Object(members) => {
+                for (key, value) in members {
+                    if key.as_str() == name {
+                        return Some(value);
+                    }
+                }
+                None
+            }
+            _ => None,
+        }
+    }
+
+    /// The items of a list, or an empty slice for any other value.
+    pub fn items(&self) -> &[Json] {
+        match self {
+            Json::List(items) => items.as_slice(),
+            _ => &[],
+        }
+    }
+
+    /// The text of a text value, or nothing for any other kind of value.
+    pub fn text(&self) -> Option<&str> {
+        match self {
+            Json::Text(text) => Some(text.as_str()),
+            _ => None,
+        }
+    }
+
+    /// A number written with digits alone that fits in `u64`, or nothing for any other value.
+    pub fn whole(&self) -> Option<u64> {
+        match self {
+            Json::Number(number) => whole_number(number.as_str()),
+            _ => None,
+        }
+    }
+
+    /// The truth of a boolean value, or nothing for any other kind of value.
+    pub fn yes(&self) -> Option<bool> {
+        match self {
+            Json::Bool(value) => Some(*value),
+            _ => None,
+        }
+    }
+}
+
+fn digit_value(byte: u8) -> Option<u64> {
+    if is_digit(byte) {
+        Some(byte.saturating_sub(b'0') as u64)
+    } else {
+        None
+    }
+}
+
+fn next_whole(value: u64, byte: u8) -> Option<u64> {
+    let digit = digit_value(byte)?;
+    let next = value.checked_mul(10)?;
+    next.checked_add(digit)
+}
+
+fn whole_number(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    let (&first, rest) = bytes.split_first()?;
+    let mut value = digit_value(first)?;
+    for &byte in rest {
+        value = next_whole(value, byte)?;
+    }
+    Some(value)
+}
+
+fn error(at: usize, message: &str) -> String {
+    format!("byte {at}: {message}")
+}
+
+fn is_blank(byte: u8) -> bool {
+    match byte {
+        b' ' | b'\t' | b'\n' | b'\r' => true,
+        _ => false,
+    }
+}
+
+fn is_digit(byte: u8) -> bool {
+    byte >= b'0' && byte <= b'9'
+}
+
+fn is_exponent_marker(byte: u8) -> bool {
+    byte == b'e' || byte == b'E'
+}
+
+fn is_sign(byte: u8) -> bool {
+    byte == b'+' || byte == b'-'
+}
+
+fn hex_table() -> &'static [u8] {
+    b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\xff\xff\xff\xff\xff\xff\xff\x0a\x0b\x0c\x0d\x0e\x0f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x0a\x0b\x0c\x0d\x0e\x0f\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+}
+
+fn hex_digit(byte: u8) -> Option<u32> {
+    let value = hex_table().get(byte as usize).copied().unwrap_or(255);
+    if value < 16 {
+        Some(value as u32)
+    } else {
+        None
+    }
+}
+
+fn hex_char(value: u32) -> char {
+    let digits = b"0123456789abcdef";
+    let byte = digits.get(value as usize).copied().unwrap_or(b'0');
+    byte as char
+}
+
+struct Reader<'a> {
+    text: &'a str,
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn byte_at(&self, index: usize) -> Option<u8> {
+        self.text.as_bytes().get(index).copied()
+    }
+
+    fn byte(&self) -> Option<u8> {
+        self.byte_at(self.at)
+    }
+
+    fn skip_blanks(&mut self) {
+        while self.byte().map(is_blank).unwrap_or(false) {
+            self.at = self.at.saturating_add(1);
+        }
+    }
+
+    fn remaining_starts_with(&self, word: &str) -> bool {
+        let end = self.at.saturating_add(word.len());
+        self.text.get(self.at..end) == Some(word)
+    }
+
+    fn read_value(&mut self, depth: usize) -> Result<Json, String> {
+        self.skip_blanks();
+        let Some(byte) = self.byte() else {
+            return Err(error(self.text.len(), "a value is missing"));
+        };
+        if byte == b'n' {
+            if self.remaining_starts_with("null") {
+                self.at = self.at.saturating_add(4);
+                return Ok(Json::Null);
+            }
+            return Err(error(self.at, "no value begins like this"));
+        }
+        if byte == b't' {
+            if self.remaining_starts_with("true") {
+                self.at = self.at.saturating_add(4);
+                return Ok(Json::Bool(true));
+            }
+            return Err(error(self.at, "no value begins like this"));
+        }
+        if byte == b'f' {
+            if self.remaining_starts_with("false") {
+                self.at = self.at.saturating_add(5);
+                return Ok(Json::Bool(false));
+            }
+            return Err(error(self.at, "no value begins like this"));
+        }
+        if byte == b'"' {
+            let text = self.read_text()?;
+            return Ok(Json::Text(text));
+        }
+        if byte == b'[' {
+            return self.read_list(depth);
+        }
+        if byte == b'{' {
+            return self.read_object(depth);
+        }
+        if byte == b'-' || is_digit(byte) {
+            return self.read_number();
+        }
+        Err(error(self.at, "no value begins like this"))
+    }
+
+    fn read_digits(&mut self) -> bool {
+        let start = self.at;
+        while let Some(byte) = self.byte() {
+            if !is_digit(byte) {
+                break;
+            }
+            self.at = self.at.saturating_add(1);
+        }
+        self.at > start
+    }
+
+    fn read_fraction(&mut self) -> Result<(), String> {
+        if self.byte() != Some(b'.') {
+            return Ok(());
+        }
+        self.at = self.at.saturating_add(1);
+        if !self.read_digits() {
+            return Err(error(self.at, "a digit is missing"));
+        }
+        Ok(())
+    }
+
+    fn read_exponent(&mut self) -> Result<(), String> {
+        let byte = self.byte().unwrap_or(0);
+        if !is_exponent_marker(byte) {
+            return Ok(());
+        }
+        self.at = self.at.saturating_add(1);
+        let next = self.byte().unwrap_or(0);
+        if is_sign(next) {
+            self.at = self.at.saturating_add(1);
+        }
+        if !self.read_digits() {
+            return Err(error(self.at, "a digit is missing"));
+        }
+        Ok(())
+    }
+
+    fn read_integer_part(&mut self) -> bool {
+        let byte = self.byte().unwrap_or(0);
+        if byte == b'0' {
+            self.at = self.at.saturating_add(1);
+            return true;
+        }
+        self.read_digits()
+    }
+
+    fn read_number(&mut self) -> Result<Json, String> {
+        let start = self.at;
+        let byte = self.byte().unwrap_or(0);
+        if byte == b'-' {
+            self.at = self.at.saturating_add(1);
+            if !self.read_integer_part() {
+                return Err(error(self.at, "a digit is missing"));
+            }
+        } else {
+            let _ = self.read_integer_part();
+        }
+        self.read_fraction()?;
+        self.read_exponent()?;
+        let text = self.text.get(start..self.at).unwrap_or("").to_string();
+        Ok(Json::Number(text))
+    }
+
+    fn read_hex4(&self, start: usize) -> Option<u32> {
+        let first = hex_digit(self.byte_at(start)?)?;
+        let second = hex_digit(self.byte_at(start.saturating_add(1))?)?;
+        let third = hex_digit(self.byte_at(start.saturating_add(2))?)?;
+        let fourth = hex_digit(self.byte_at(start.saturating_add(3))?)?;
+        Some((first << 12) | (second << 8) | (third << 4) | fourth)
+    }
+
+    fn pair_low(&self) -> Option<u32> {
+        if self.text.get(self.at..self.at.saturating_add(2)) != Some("\\u") {
+            return None;
+        }
+        let low = self.read_hex4(self.at.saturating_add(2))?;
+        match low {
+            0xDC00..=0xDFFF => Some(low),
+            _ => None,
+        }
+    }
+
+    fn push_unit(&mut self, output: &mut String, unit: u32) {
+        if unit < 0xDC00 {
+            if unit >= 0xD800 {
+                if let Some(low) = self.pair_low() {
+                    let code = 0x10000u32
+                        .saturating_add(unit.saturating_sub(0xD800) << 10)
+                        .saturating_add(low.saturating_sub(0xDC00));
+                    self.at = self.at.saturating_add(6);
+                    output.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                } else {
+                    output.push('\u{FFFD}');
+                }
+            } else {
+                output.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
+            }
+        } else if unit <= 0xDFFF {
+            output.push('\u{FFFD}');
+        } else {
+            output.push(char::from_u32(unit).unwrap_or('\u{FFFD}'));
+        }
+    }
+
+    fn read_escape(&mut self, output: &mut String, escape_at: usize) -> Result<(), String> {
+        let Some(first) = self.byte() else {
+            return Err(error(escape_at, "no such escape"));
+        };
+        match first {
+            b'"' => {
+                self.at = self.at.saturating_add(1);
+                output.push('"');
+            }
+            b'\\' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\\');
+            }
+            b'/' => {
+                self.at = self.at.saturating_add(1);
+                output.push('/');
+            }
+            b'b' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\u{0008}');
+            }
+            b'f' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\u{000c}');
+            }
+            b'n' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\n');
+            }
+            b'r' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\r');
+            }
+            b't' => {
+                self.at = self.at.saturating_add(1);
+                output.push('\t');
+            }
+            b'u' => {
+                self.at = self.at.saturating_add(1);
+                let Some(unit) = self.read_hex4(self.at) else {
+                    return Err(error(escape_at, "no such escape"));
+                };
+                self.at = self.at.saturating_add(4);
+                self.push_unit(output, unit);
+            }
+            _ => return Err(error(escape_at, "no such escape")),
+        }
+        Ok(())
+    }
+
+    fn scan_plain(&mut self) -> Result<(), String> {
+        loop {
+            match self.byte() {
+                None => return Err(error(self.text.len(), "a text has no end")),
+                Some(b'"') | Some(b'\\') => return Ok(()),
+                Some(byte) => {
+                    if byte < 32 {
+                        return Err(error(self.at, "a control character in a text"));
+                    }
+                    self.at = self.at.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    fn read_text(&mut self) -> Result<String, String> {
+        self.at = self.at.saturating_add(1);
+        let mut output = String::new();
+        loop {
+            let start = self.at;
+            self.scan_plain()?;
+            output.push_str(self.text.get(start..self.at).unwrap_or(""));
+            if self.byte() == Some(b'"') {
+                self.at = self.at.saturating_add(1);
+                return Ok(output);
+            }
+            let escape_at = self.at;
+            self.at = self.at.saturating_add(1);
+            self.read_escape(&mut output, escape_at)?;
+        }
+    }
+
+    fn read_list(&mut self, depth: usize) -> Result<Json, String> {
+        if depth >= 100 {
+            return Err(error(self.at, "too many lists and objects inside each other"));
+        }
+        self.at = self.at.saturating_add(1);
+        self.skip_blanks();
+        let mut items: Vec<Json> = Vec::new();
+        if self.byte() == Some(b']') {
+            self.at = self.at.saturating_add(1);
+            return Ok(Json::List(items));
+        }
+        loop {
+            let value = self.read_value(depth.saturating_add(1))?;
+            items.push(value);
+            self.skip_blanks();
+            match self.byte() {
+                Some(b',') => {
+                    self.at = self.at.saturating_add(1);
+                }
+                Some(b']') => {
+                    self.at = self.at.saturating_add(1);
+                    return Ok(Json::List(items));
+                }
+                Some(_) => return Err(error(self.at, "a comma or the end is missing")),
+                None => return Err(error(self.text.len(), "a comma or the end is missing")),
+            }
+        }
+    }
+
+    fn read_member(
+        &mut self,
+        depth: usize,
+        seen: &mut BTreeSet<String>,
+    ) -> Result<(String, Json), String> {
+        self.skip_blanks();
+        if self.byte() != Some(b'"') {
+            return Err(error(self.at, "a name is missing"));
+        }
+        let name_at = self.at;
+        let name = self.read_text()?;
+        if !seen.insert(name.clone()) {
+            return Err(error(name_at, "a name comes twice"));
+        }
+        self.skip_blanks();
+        if self.byte() != Some(b':') {
+            return Err(error(self.at, "a colon is missing"));
+        }
+        self.at = self.at.saturating_add(1);
+        let value = self.read_value(depth.saturating_add(1))?;
+        Ok((name, value))
+    }
+
+    fn read_object(&mut self, depth: usize) -> Result<Json, String> {
+        if depth >= 100 {
+            return Err(error(self.at, "too many lists and objects inside each other"));
+        }
+        self.at = self.at.saturating_add(1);
+        self.skip_blanks();
+        let mut members: Vec<(String, Json)> = Vec::new();
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        if self.byte() == Some(b'}') {
+            self.at = self.at.saturating_add(1);
+            return Ok(Json::Object(members));
+        }
+        loop {
+            let (name, value) = self.read_member(depth, &mut seen)?;
+            members.push((name, value));
+            self.skip_blanks();
+            match self.byte() {
+                Some(b',') => {
+                    self.at = self.at.saturating_add(1);
+                }
+                Some(b'}') => {
+                    self.at = self.at.saturating_add(1);
+                    return Ok(Json::Object(members));
+                }
+                Some(_) => return Err(error(self.at, "a comma or the end is missing")),
+                None => return Err(error(self.text.len(), "a comma or the end is missing")),
+            }
+        }
+    }
+}
+
+/// Reads one JSON value with blanks around it, or gives `byte N: ` and what is wrong.
+pub fn read(text: &str) -> Result<Json, String> {
+    let mut reader = Reader { text, at: 0 };
+    reader.skip_blanks();
+    let value = reader.read_value(0)?;
+    reader.skip_blanks();
+    if reader.at < text.len() {
+        return Err(error(reader.at, "something follows the value"));
+    }
+    drop(reader);
+    Ok(value)
+}
+
+fn write_text(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            _ => {
+                let code = character as u32;
+                if code < 32 {
+                    out.push_str("\\u00");
+                    out.push(hex_char((code >> 4) & 15));
+                    out.push(hex_char(code & 15));
+                } else {
+                    out.push(character);
+                }
+            }
+        }
+    }
+    out.push('"');
+}
+
+fn write_value(value: &Json, out: &mut String) {
+    match value {
+        Json::Null => out.push_str("null"),
+        Json::Bool(true) => out.push_str("true"),
+        Json::Bool(false) => out.push_str("false"),
+        Json::Number(number) => out.push_str(number.as_str()),
+        Json::Text(text) => write_text(text.as_str(), out),
+        Json::List(items) => write_list(items, out),
+        Json::Object(members) => write_object(members, out),
+    }
+}
+
+fn write_list(items: &[Json], out: &mut String) {
+    out.push('[');
+    if let Some((first, rest)) = items.split_first() {
+        write_value(first, out);
+        for item in rest {
+            out.push(',');
+            write_value(item, out);
+        }
+    }
+    out.push(']');
+}
+
+fn write_object(members: &[(String, Json)], out: &mut String) {
+    out.push('{');
+    if let Some((first, rest)) = members.split_first() {
+        let (name, value) = first;
+        write_text(name.as_str(), out);
+        out.push(':');
+        write_value(value, out);
+        for (name, value) in rest {
+            out.push(',');
+            write_text(name.as_str(), out);
+            out.push(':');
+            write_value(value, out);
+        }
+    }
+    out.push('}');
+}
+
+/// Writes `value` as JSON with no blanks, keeping numbers as they stand and escaping texts.
+pub fn write(value: &Json) -> String {
+    let mut out = String::new();
+    write_value(value, &mut out);
+    out
+}

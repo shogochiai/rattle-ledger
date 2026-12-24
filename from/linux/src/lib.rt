@@ -1,0 +1,261 @@
+//! The calls of Linux that Rattle's library leaves out, since they start other processes or act on them.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+mod raw {
+    unsafe extern "C" {
+        #[link_name = "linux.fork"]
+        pub safe fn fork() -> isize;
+
+        #[link_name = "linux.execve"]
+        pub safe fn execve(path: *const u8, words: *const *const u8, names: *const *const u8) -> isize;
+
+        #[link_name = "linux.wait4"]
+        pub safe fn wait4(child: i32, status: &mut i32, options: i32, usage: &mut [i64; 18]) -> isize;
+
+        #[link_name = "linux.kill"]
+        pub safe fn kill(number: i32, signal: u32) -> isize;
+
+        #[link_name = "linux.prctl"]
+        pub safe fn prctl(option: u32, value: usize) -> isize
+            requires { option ≡ 1 };
+
+        #[link_name = "linux.prctl"]
+        pub safe fn adopt(option: u32, value: usize) -> isize
+            requires { (option ≡ 36) × (value ≡ 1) };
+
+        #[link_name = "linux.rt_sigaction"]
+        pub safe fn sigaction(signal: u32, action: &[u64; 4], before: Option<&mut [u64; 4]>, size: usize) -> isize
+            requires { (action.now ≡ [ 0, 0, 0, 0 ]) × (size ≡ 8) };
+
+        #[link_name = "linux.rt_sigprocmask"]
+        pub safe fn sigprocmask(how: u32, set: &[u8; 8], before: Option<&mut [u8; 8]>, size: usize) -> isize
+            requires { (how ≡ 2) × (set.now ≡ [ 0, 0, 0, 0, 0, 0, 0, 0 ]) × (size ≡ 8) };
+
+        #[link_name = "linux.ioctl"]
+        pub safe fn unlock(terminal: i32, request: u32, value: &i32) -> isize
+            requires { request ≡ 0x40045431 };
+
+        #[link_name = "linux.ioctl"]
+        pub safe fn number(terminal: i32, request: u32, value: &mut u32) -> isize
+            requires { request ≡ 0x80045430 };
+
+        #[link_name = "linux.ioctl"]
+        pub safe fn take(terminal: i32, request: u32, value: usize) -> isize
+            requires { (request ≡ 0x540e) × (value ≡ 0) };
+
+        #[link_name = "linux.ioctl"]
+        pub safe fn size(terminal: i32, request: u32, value: &[u16; 4]) -> isize
+            requires { request ≡ 0x5414 };
+
+        #[link_name = "linux.poll"]
+        pub safe fn poll(entries: &mut [u64; 2], count: u32, millis: i32) -> isize
+            requires { count ≡ 2 };
+    }
+}
+
+/// Turns Linux's answer into a number or the positive error's number.
+fn result_of(answer: isize) -> Result<i32, i32> {
+    if answer < 0 {
+        Err(0i32.saturating_sub(answer as i32))
+    } else {
+        Ok(answer as i32)
+    }
+}
+
+/// Starts a copy of this process in which only this thread goes on, does `work`, and then ends with 127.
+/// The caller gets the child's number, or the error's number. `work` may only make calls of Linux with what
+/// was made ready before the copy, since another thread may have held a lock or been in the allocator at
+/// that moment, so it can't allocate, free, print or panic. It borrows what it uses: a list that is moved
+/// into it would be freed in the child.
+pub fn start(work: impl FnOnce()) -> Result<i32, i32> {
+    let answer = result_of(raw::fork());
+    if answer.as_ref().is_ok_and(|child| *child == 0) {
+        work();
+        std::os::linux::exit_group(127);
+    }
+    answer
+}
+
+/// Texts laid out as `execve` takes them: each ended by a zero, and a list of their addresses ended by a
+/// null. The texts are kept too, since the addresses point into them.
+pub struct Words {
+    texts: Vec<u8>,
+    addresses: Vec<*const u8>,
+}
+
+impl Words {
+    /// Lays texts out for `execve`, or gives nothing if a text has a zero in it.
+    pub fn of(texts_in: &[String]) -> Option<Words> {
+        let mut texts: Vec<u8> = Vec::new();
+        let mut offsets: Vec<usize> = Vec::new();
+        for text in texts_in {
+            offsets.push(texts.len());
+            for byte in text.as_bytes() {
+                if *byte == 0 {
+                    return None;
+                }
+                texts.push(*byte);
+            }
+            texts.push(0);
+        }
+        let mut addresses: Vec<*const u8> = offsets
+            .iter()
+            .map(|at| texts.get(*at..).map(|rest| rest.as_ptr()).unwrap_or(std::ptr::null::<u8>()))
+            .collect();
+        addresses.push(std::ptr::null::<u8>());
+        Some(Words { texts, addresses })
+    }
+}
+
+/// Replaces the program with the first text of `words` as its path and `names` as NAME=VALUE texts. It
+/// doesn't look into PATH, comes back only with an error's number, and nothing in it allocates.
+pub fn execute(words: &Words, names: &Words) -> i32 {
+    let path = words.addresses.first().copied().unwrap_or(std::ptr::null::<u8>());
+    let answer = raw::execve(path, words.addresses.as_ptr(), names.addresses.as_ptr());
+    0i32.saturating_sub(answer as i32)
+}
+
+/// How a child ended: by its own code, or by a signal.
+#[derive(PartialEq)]
+pub enum End {
+    Exited(u8),
+    Killed(u8),
+}
+
+/// A child's end and what it used: the user's and the system's microseconds, and the most memory in KiB.
+pub struct Ended {
+    pub end: End,
+    pub user_micros: u64,
+    pub system_micros: u64,
+    pub memory_kib: u64,
+}
+
+/// What a status from `wait4` says: an exit code or the signal that ended the child.
+pub fn end_of(status: i32) -> End {
+    if (status & 0x7f) == 0 {
+        End::Exited(((status >> 8) & 0xff) as u8)
+    } else {
+        End::Killed((status & 0x7f) as u8)
+    }
+}
+
+impl Ended {
+    /// What Linux's status and usage numbers mean: whether the child exited or was killed, its user and
+    /// system microseconds, and its most memory in KiB.
+    pub fn of(status: i32, usage: &[i64; 18]) -> Ended {
+        let [user_seconds, user_micros, system_seconds, system_micros, memory_kib, ..] = *usage;
+        Ended {
+            end: end_of(status),
+            user_micros: (user_seconds as u64).saturating_mul(1_000_000).saturating_add(user_micros as u64),
+            system_micros: (system_seconds as u64).saturating_mul(1_000_000).saturating_add(system_micros as u64),
+            memory_kib: memory_kib as u64,
+        }
+    }
+}
+
+/// Waits for one child to end, giving its end or an error's number. Its number is free once its end was
+/// given, and may then be another process's. A number below 2 is refused with 22.
+fn waited(child: i32, options: i32) -> Result<Option<Ended>, i32> {
+    if child < 2 {
+        return Err(22);
+    }
+    let mut status: i32 = 0;
+    let mut usage = [0i64; 18];
+    let answer = result_of(raw::wait4(child, &mut status, options, &mut usage))?;
+    if answer == 0 {
+        Ok(None)
+    } else {
+        Ok(Some(Ended::of(status, &usage)))
+    }
+}
+
+/// Waits for a child to end, giving its end or an error's number. The child's number is free once its end
+/// was given, and may then be another process's. A number below 2 is refused with 22.
+pub fn wait(child: i32) -> Result<Ended, i32> {
+    waited(child, 0)?.ok_or(10)
+}
+
+/// Asks whether a child has ended, without waiting, giving its end or an error's number; a running child
+/// gives nothing. A number below 2 is refused with 22.
+pub fn look(child: i32) -> Result<Option<Ended>, i32> {
+    waited(child, 1)
+}
+
+/// Sends a signal to a child, giving 0 or an error's number. A number below 2 is refused with 22.
+pub fn kill(child: i32, signal: u32) -> i32 {
+    if child < 2 {
+        return 22;
+    }
+    0i32.saturating_sub(raw::kill(child, signal) as i32)
+}
+
+/// Sends a signal to the group of a leader, giving 0 or an error's number. A number below 2 is refused
+/// with 22.
+pub fn kill_group(leader: i32, signal: u32) -> i32 {
+    if leader < 2 {
+        return 22;
+    }
+    0i32.saturating_sub(raw::kill(0i32.saturating_sub(leader), signal) as i32)
+}
+
+/// Asks that this process gets `signal` when the thread that started it ends, giving 0 or an error's number.
+pub fn die_with_parent(signal: u32) -> i32 {
+    0i32.saturating_sub(raw::prctl(1, signal as usize) as i32)
+}
+
+/// Makes this process the parent of its orphans, giving 0 or an error's number: if a process that it has started, or one
+/// that those have started, ends before its own children, these become this process's children. It holds until the
+/// process ends, and what the process starts doesn't inherit it.
+pub fn adopt_orphans() -> i32 {
+    0i32.saturating_sub(raw::adopt(36, 1) as i32)
+}
+
+/// Makes `signal` do again what it does by default, giving 0 or an error's number.
+pub fn signal_as_usual(signal: u32) -> i32 {
+    0i32.saturating_sub(raw::sigaction(signal, &[0u64, 0, 0, 0], None, 8) as i32)
+}
+
+/// Unblocks every signal in this thread, giving 0 or an error's number.
+pub fn unblock_signals() -> i32 {
+    0i32.saturating_sub(raw::sigprocmask(2, &[0u8, 0, 0, 0, 0, 0, 0, 0], None, 8) as i32)
+}
+
+/// Unlocks a terminal master so that its other end can be opened, giving 0 or an error's number.
+pub fn unlock_terminal(master: i32) -> i32 {
+    let value: i32 = 0;
+    0i32.saturating_sub(raw::unlock(master, 0x40045431, &value) as i32)
+}
+
+/// Gives the number of a terminal master's other end, or an error's number.
+pub fn terminal_number(master: i32) -> Result<u32, i32> {
+    let mut number: u32 = 0;
+    result_of(raw::number(master, 0x80045430, &mut number))?;
+    Ok(number)
+}
+
+/// Makes `stream` the terminal of this process's session, which this process leads, giving 0 or an error's
+/// number.
+pub fn take_terminal(stream: i32) -> i32 {
+    0i32.saturating_sub(raw::take(stream, 0x540e, 0) as i32)
+}
+
+/// Sets a terminal's size, giving 0 or an error's number.
+pub fn set_size(terminal: i32, columns: u16, rows: u16) -> i32 {
+    let size = [rows, columns, 0u16, 0u16];
+    0i32.saturating_sub(raw::size(terminal, 0x5414, &size) as i32)
+}
+
+/// Waits until one of two descriptors can be read or has ended, but no longer than `millis`, and says
+/// which. A descriptor below 0 is left out, and an error of Linux gives neither.
+pub fn ready(first: i32, second: i32, millis: i32) -> (bool, bool) {
+    let mut entries = [
+        (first as u32 as u64) | (1u64 << 32),
+        (second as u32 as u64) | (1u64 << 32),
+    ];
+    let _answer = raw::poll(&mut entries, 2, millis);
+    // When poll fails Linux writes no answer that could be mistaken for one: the upper 16 bits of both entries are 0
+    // before the call and stay 0, so nothing more is asked.
+    let [first_entry, second_entry] = entries;
+    (((first_entry >> 48) != 0, (second_entry >> 48) != 0))
+}

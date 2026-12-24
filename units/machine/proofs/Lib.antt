@@ -3,7 +3,8 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 pub mod Lists
 
 from Rattle.core.specs.Lemmas.Auto use with_exact_clones, with_lists
-from Rattle.machine.crate.needs use diff-loop-i-preserved-goal, impl-State-apply-returns-goal, renewed-loop-i-preserved-goal
+from Rattle.machine.crate.needs use
+    diff-loop-i-preserved-goal, diff-returns-goal, impl-State-apply-returns-goal, renewed-loop-i-preserved-goal
 from Rattle.machine.crate.proofs.Lists use renewed_beyond, renewed_next, turn_nowhere, turn_there, turns_next
 from Rattle.machine.specs.Machine use fresh, turned
 from RattleGenerated.Prelude use Some, inl, inr, length, ◌≡◌, ◌≤◌
@@ -41,3 +42,8 @@ renewed-loop-i-preserved known = elim known.after-match-get.branch [
       let one = renewed_beyond known.args.at known.loop-i.i known.args.olds.now known.args.news.now known.element-news.value beyond
           known.element-news.is in
       grind (with_exact_clones, append_assoc, append-nil, one, it) ]
+
+pub diff-returns {𝓁} : diff-returns-goal {𝓁}
+diff-returns known = elim known.after-if-not-eq.branch [
+    inl way ↦ grind (with_lists, with_exact_clones, append_assoc, way)
+  | inr way ↦ grind (with_lists, with_exact_clones, append_assoc, append-nil, way) ]

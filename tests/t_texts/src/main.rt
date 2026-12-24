@@ -1,14 +1,13 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-use json::Json;
-use std::mem::drop;
 use machine::{Change, Daemon, Doing, Entry, Log, Now, State};
-use texts::{flag, log_text, quoted, read_log, read_now, read_own, read_settings, text, whole, write_own, Own, Settings};
+use texts::{Own, flag, log_text, quoted, read_now, read_own, read_settings, read_state, text, whole, write_own};
 
 fn main() {
     what_stands_under_a_name();
     what_a_program_says();
-    transactions_come_back();
+    what_a_packet_says();
+    what_is_written();
     what_a_home_keeps();
     what_a_person_sets();
     long_texts_and_many_daemons();
@@ -16,174 +15,30 @@ fn main() {
     other_texts_are_refused();
 }
 
+/// `WORK|STEP|TITLE`, or `free`.
 fn doing_text(doing: &Doing) -> String {
     match doing {
-        Doing::At { work, step, title } => format!("{work} {step} {title}"),
-        Doing::Free { ended } => format!("free {ended}"),
+        Doing::At { work, step, title } => format!("{work}|{step}|{title}"),
+        Doing::Free => "free".to_string(),
     }
 }
 
-fn repeated(part: &str, count: usize) -> String {
-    let mut out = String::new();
-    for _ in 0..count {
-        out.push_str(part);
-    }
-    out
+/// All that a program says: `PROGRAM / STILL / ENDED / DAEMON; DAEMON`.
+fn now_of(source: &str) -> String {
+    let it = read_now(source).unwrap();
+    let daemons: Vec<String> = it.daemons.iter().map(doing_text).collect();
+    format!("{} / {} / {} / {}", it.program, it.still, it.ended, daemons.join("; "))
 }
 
-fn empty_daemons(count: usize) -> String {
-    let mut out = String::new();
-    for i in 0..count {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str("{}");
-    }
-    out
-}
-
-fn now_of(source: &str) -> Now {
-    match read_now(source) {
-        Ok(found) => found,
-        Err(reason) => {
-            assert!(reason == "");
-            Now { program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new() }
-        }
-    }
-}
-
-fn log_of(source: &str) -> Log {
-    match read_log(source) {
-        Ok(found) => found,
-        Err(reason) => {
-            assert!(reason == "");
-            Log::new()
-        }
-    }
-}
-
-fn own_of(source: &str) -> Own {
-    match read_own(source) {
-        Ok(found) => found,
-        Err(reason) => {
-            assert!(reason == "");
-            Own { name: String::new(), mine: Vec::new(), log: Log::new() }
-        }
-    }
-}
-
-fn settings_of(source: &str) -> Settings {
-    match read_settings(source) {
-        Ok(found) => found,
-        Err(reason) => {
-            assert!(reason == "");
-            Settings { board: String::new(), label: String::new(), port: 0 }
-        }
-    }
-}
-
-fn now_refused(source: &str, reason: &str) {
-    assert!(read_now(source).err() == Some(reason.to_string()));
-}
-
-fn log_refused(source: &str, reason: &str) {
-    assert!(read_log(source).err() == Some(reason.to_string()));
-}
-
-fn own_refused(source: &str, reason: &str) {
-    assert!(read_own(source).err() == Some(reason.to_string()));
-}
-
-fn settings_refused(source: &str, reason: &str) {
-    assert!(read_settings(source).err() == Some(reason.to_string()));
-}
-
-fn is_place(change: &Change) -> Option<usize> {
-    match change {
-        Change::Is(place, _) => Some(*place),
-        _ => None,
-    }
-}
-
-fn kind_of(change: &Change) -> &'static str {
-    match change { Change::Enter(_) => "enter", Change::Is(_, _) => "is", Change::Note(_) => "note", Change::Leave => "leave" }
-}
-
-fn state_above() -> &'static str {
-    "{\"program\":\"builder 12\",\"processors\":8,\"memory\":15990,\"still\":\"\",\"left\":false,\"daemons\":[{\"work\":\"shop 84\",\"step\":\"measuring\",\"title\":\"the cart\",\"since\":1798028160,\"began\":1798027200},{\"ended\":\"shop 85: refused\",\"since\":1798028160,\"began\":1798028160}]}"
-}
-
-fn log_above() -> &'static str {
-    "\"state\":{\"program\":\"builder 12\",\"processors\":8,\"memory\":15990,\"still\":\"\",\"left\":false,\"daemons\":[{\"work\":\"shop 84\",\"step\":\"measuring\",\"title\":\"the cart\",\"since\":1798028160,\"began\":1798027200},{\"ended\":\"shop 85: refused\",\"since\":1798028160,\"began\":1798028160}]},\"log\":[{\"time\":1798027200,\"enter\":{\"program\":\"builder 12\",\"processors\":8,\"memory\":15990,\"still\":\"\",\"daemons\":[{\"work\":\"shop 84\",\"step\":\"planning\",\"title\":\"the cart\"},{\"ended\":\"\"}]}},{\"time\":1798027500,\"is\":{\"daemon\":2,\"work\":\"shop 85\",\"step\":\"planning\",\"title\":\"the price\"}},{\"time\":1798028160,\"is\":{\"daemon\":2,\"ended\":\"shop 85: refused\"}},{\"time\":1798028100,\"note\":\"the disk is full\"},{\"time\":1798029000,\"leave\":true}]}"
-}
-
-
-fn escaped_text() -> &'static str {
-    "a\"b\\c\nd\te\rf\u{0008}g\u{000c}h\u{0001}i"
-}
-
-fn escaped_json() -> &'static str {
-    "\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\""
-}
-
-fn escaped_log() -> Log {
-    let raw = escaped_text().to_string();
-    let base = State {
-        program: raw.clone(),
-        processors: 1,
-        memory: 2,
-        still: raw.clone(),
-        left: false,
-        daemons: vec![
-            Daemon {
-                doing: Doing::At { work: raw.clone(), step: raw.clone(), title: raw.clone() },
-                since: 3,
-                began: 4,
-            },
-            Daemon {
-                doing: Doing::Free { ended: raw.clone() },
-                since: 5,
-                began: 6,
-            },
-        ],
-    };
-    let enter = Now {
-        program: raw.clone(),
-        processors: 1,
-        memory: 2,
-        still: raw.clone(),
-        daemons: vec![
-            Doing::At { work: raw.clone(), step: raw.clone(), title: raw.clone() },
-            Doing::Free { ended: raw.clone() },
-        ],
-    };
-    let rest = vec![
-        Entry { at: 7, change: Change::Enter(enter) },
-        Entry {
-            at: 8,
-            change: Change::Is(1, Doing::At { work: raw.clone(), step: raw.clone(), title: raw.clone() }),
-        },
-        Entry { at: 9, change: Change::Is(1, Doing::Free { ended: raw.clone() }) },
-        Entry { at: 10, change: Change::Note(raw.clone()) },
-        Entry { at: 11, change: Change::Leave },
-    ];
-    Log { base, rest }
-}
-
-fn escaped_log_text() -> &'static str {
-    "\"state\":{\"program\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"processors\":1,\"memory\":2,\"still\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"left\":false,\"daemons\":[{\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"since\":3,\"began\":4},{\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"since\":5,\"began\":6}]},\"log\":[{\"time\":7,\"enter\":{\"program\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"processors\":1,\"memory\":2,\"still\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"daemons\":[{\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"},{\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}]}},{\"time\":8,\"is\":{\"daemon\":2,\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}},{\"time\":9,\"is\":{\"daemon\":2,\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}},{\"time\":10,\"note\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"},{\"time\":11,\"leave\":true}]}"
-}
-
-fn escaped_own_text() -> &'static str {
-    "{\"form\":1,\"name\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"mine\":[\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"plain\"],\"state\":{\"program\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"processors\":1,\"memory\":2,\"still\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"left\":false,\"daemons\":[{\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"since\":3,\"began\":4},{\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"since\":5,\"began\":6}]},\"log\":[{\"time\":7,\"enter\":{\"program\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"processors\":1,\"memory\":2,\"still\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"daemons\":[{\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"},{\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}]}},{\"time\":8,\"is\":{\"daemon\":2,\"work\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"step\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\",\"title\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}},{\"time\":9,\"is\":{\"daemon\":2,\"ended\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"}},{\"time\":10,\"note\":\"a\\\"b\\\\c\\nd\\te\\rf\\u0008g\\u000ch\\u0001i\"},{\"time\":11,\"leave\":true}]}\n"
+/// The same of a state, with `left` before the daemons, and with `since` and `began` behind each daemon.
+fn state_of(source: &str) -> String {
+    let it = read_state(source).unwrap();
+    let daemons: Vec<String> = it.daemons.iter().map(|one| format!("{} {} {}", doing_text(&one.doing), one.since, one.began)).collect();
+    format!("{} / {} / {} / {} / {}", it.program, it.still, it.ended, it.left, daemons.join("; "))
 }
 
 fn what_stands_under_a_name() {
-    let it = Json::Object(vec![
-        ("a".to_string(), Json::Text("x".to_string())),
-        ("n".to_string(), Json::Number("7".to_string())),
-        ("b".to_string(), Json::Bool(true)),
-    ]);
+    let it = json::read(r#"{"a":"x","n":7,"b":true,"big":18446744073709551616,"most":18446744073709551615}"#).unwrap();
     assert!(text(&it, "a") == Ok("x".to_string()));
     assert!(whole(&it, "n") == Ok(7));
     assert!(flag(&it, "b") == Ok(true));
@@ -193,342 +48,173 @@ fn what_stands_under_a_name() {
     assert!(text(&it, "n") == Err("n isn't a text".to_string()));
     assert!(whole(&it, "a") == Err("a isn't a whole number".to_string()));
     assert!(flag(&it, "n") == Err("n isn't true or false".to_string()));
-    let big = Json::Object(vec![("n".to_string(), Json::Number("18446744073709551616".to_string()))]);
-    assert!(whole(&big, "n") == Err("n isn't a whole number".to_string()));
+    assert!(whole(&it, "most") == Ok(18446744073709551615));
+    assert!(whole(&it, "big") == Err("big isn't a whole number".to_string()));
 }
 
 fn what_a_program_says() {
-    let source = "{\"form\":1,\"program\":\"builder 12\",\"still\":\"\",\"daemons\":[{\"work\":\"shop 84\",\"step\":\"measuring\",\"title\":\"the cart\"},{\"ended\":\"shop 85: refused\"},{\"work\":\"shop 86\",\"ended\":\"old\"}]}";
-    let parsed = now_of(source);
-    assert!(parsed.program == "builder 12");
-    assert!(parsed.processors == 0);
-    assert!(parsed.memory == 0);
-    assert!(parsed.still == "");
-    assert!(parsed.daemons.len() == 3);
-    assert!(doing_text(&parsed.daemons[0]) == "shop 84 measuring the cart");
-    assert!(doing_text(&parsed.daemons[1]) == "free shop 85: refused");
-    assert!(doing_text(&parsed.daemons[2]) == "shop 86  ");
-    let other = now_of("{\"new\":[1],\"form\":1,\"memory\":5,\"processors\":2,\"daemons\":[{\"work\":\"\",\"step\":\"x\",\"ended\":\"y\",\"at\":1}]}");
-    assert!(other.processors == 2);
-    assert!(other.memory == 5);
-    assert!(other.daemons.len() == 1);
-    assert!(doing_text(&other.daemons[0]) == "free y");
-    let empty = now_of("{\"form\":1}");
-    assert!(empty.program == "");
-    assert!(empty.processors == 0);
-    assert!(empty.memory == 0);
-    assert!(empty.still == "");
-    assert!(empty.daemons.is_empty());
+    let source = r#"{"form":1,"program":"builder 12","still":"the disk is full","ended":"2026-12-23T11:58:00Z shop 82, the price: withdrawn\n2026-12-23T11:50:00Z shop 83, the door: merged as version 83","daemons":[{"work":"shop 84","step":"measuring","title":"the cart"},{}]}"#;
+    let ended = "2026-12-23T11:58:00Z shop 82, the price: withdrawn\n2026-12-23T11:50:00Z shop 83, the door: merged as version 83";
+    assert!(now_of(source) == format!("builder 12 / the disk is full / {ended} / shop 84|measuring|the cart; free"));
+    assert!(now_of(r#"{"new":[1],"form":1,"daemons":[{"work":"","step":"asking","at":1},{"work":"shop 86"}]}"#) == " /  /  / free; shop 86||");
+    assert!(now_of(r#"{"form":1}"#) == " /  /  / ");
 }
 
-fn transactions_come_back() {
-    let base = State {
-        program: "builder 12".to_string(), processors: 8, memory: 15990, still: String::new(), left: false,
-        daemons: vec![
-            Daemon {
-                doing: Doing::At {
-                    work: "shop 84".to_string(), step: "measuring".to_string(), title: "the cart".to_string(),
-                },
-                since: 1798028160, began: 1798027200,
-            },
-            Daemon {
-                doing: Doing::Free { ended: "shop 85: refused".to_string() },
-                since: 1798028160, began: 1798028160,
-            },
-        ],
-    };
+fn what_a_packet_says() {
+    let source = r#"{"form":1,"name":"attic-1","number":7,"state":{"program":"builder 12","still":"no room","ended":"one\ntwo","left":false,"daemons":[{"since":1798028160,"began":1798027200,"work":"shop 84","step":"measuring","title":"the cart"},{"since":1798028100,"began":1798028040}]},"log":[7]}"#;
+    let is = "builder 12 / no room / one\ntwo / false / shop 84|measuring|the cart 1798028160 1798027200; free 1798028100 1798028040";
+    assert!(state_of(source) == is);
+    let later = r#"{"form":1,"state":{"program":"another"}}"#;
+    assert!(state_of(&format!("{source}\n{later}\n")) == is);
+    assert!(state_of(r#"{"form":1,"state":{"left":true}}"#) == " /  /  / true / ");
+    assert!(state_of(r#"{"form":1,"state":{"daemons":[{"work":"shop 86"}]}}"#) == " /  /  / false / shop 86|| 0 0");
+}
+
+fn at(work: &str, step: &str, title: &str) -> Doing {
+    Doing::At { work: work.to_string(), step: step.to_string(), title: title.to_string() }
+}
+
+/// A machine whose texts all have a `"` in them, so each of them has to be written as JSON has it, and all are different.
+fn odd() -> State {
+    State {
+        program: "p\"1".to_string(),
+        still: "s\"1".to_string(),
+        ended: "e\"1\nx".to_string(),
+        left: false,
+        daemons: vec![Daemon { doing: at("w\"1", "t\"1", "i\"1"), since: 30, began: 20 }, Daemon { doing: Doing::Free, since: 50, began: 40 }],
+    }
+}
+
+fn odd_text() -> &'static str {
+    r#"{"program":"p\"1","still":"s\"1","ended":"e\"1\nx","left":false,"daemons":[{"since":30,"began":20,"work":"w\"1","step":"t\"1","title":"i\"1"},{"since":50,"began":40}]}"#
+}
+
+fn what_is_written() {
+    assert!(quoted("a\"b\\c\nd\te\rf\u{8}g\u{c}h\u{1}i/é") == r#""a\"b\\c\nd\te\rf\u0008g\u000ch\u0001i/é""#);
     let enter = Now {
-        program: "builder 12".to_string(), processors: 8, memory: 15990, still: String::new(),
-        daemons: vec![
-            Doing::At { work: "shop 84".to_string(), step: "planning".to_string(), title: "the cart".to_string() },
-            Doing::Free { ended: String::new() },
-        ],
+        program: "p\"2".to_string(),
+        still: "s\"2".to_string(),
+        ended: "e\"2".to_string(),
+        daemons: vec![Doing::Free, at("w\"2", "t\"2", "i\"2")],
     };
-    let rest = vec![
-        Entry { at: 1798027200, change: Change::Enter(enter) },
-        Entry {
-            at: 1798027500,
-            change: Change::Is(1, Doing::At {
-                work: "shop 85".to_string(), step: "planning".to_string(), title: "the price".to_string(),
-            }),
-        },
-        Entry { at: 1798028160, change: Change::Is(1, Doing::Free { ended: "shop 85: refused".to_string() }) },
-        Entry { at: 1798028100, change: Change::Note("the disk is full".to_string()) },
-        Entry { at: 1798029000, change: Change::Leave },
+    let last = vec![
+        Entry { at: 60, change: Change::Enter(enter) },
+        Entry { at: 70, change: Change::Is(1, at("w\"3", "t\"3", "i\"3")) },
+        Entry { at: 80, change: Change::Is(0, Doing::Free) },
+        Entry { at: 90, change: Change::Note { still: "s\"4".to_string(), ended: "e\"4".to_string() } },
+        Entry { at: 95, change: Change::Leave },
     ];
-    let log = Log { base, rest };
-    let expected = log_above();
-    assert!(log_text(&log) == expected);
-    let mut source = String::new();
-    source.push_str("{\"form\":1,");
-    source.push_str(expected);
-    let back = log_of(&source);
-    assert!(log_text(&back) == expected);
-    assert!(is_place(&back.rest[0].change) == None);
-    assert!(is_place(&back.rest[2].change) == Some(1));
-    let left = Log {
-        base: State {
-            program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new(), left: true,
-        },
-        rest: Vec::new(),
-    };
-    let left_text = "\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":true,\"daemons\":[]},\"log\":[]}";
-    assert!(log_text(&left) == left_text);
-    let mut left_source = String::new();
-    left_source.push_str("{\"form\":1,");
-    left_source.push_str(left_text);
-    let left_back = log_of(&left_source);
-    assert!(left_back.base.left);
-    assert!(log_text(&left_back) == left_text);
-    let zero = log_of("{\"form\":1,\"state\":{},\"log\":[{\"is\":{\"daemon\":0}}]}");
-    assert!(log_text(&zero) == "\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":false,\"daemons\":[]},\"log\":[{\"time\":0,\"is\":{\"daemon\":1,\"ended\":\"\"}}]}");
-    assert!(is_place(&zero.rest[0].change) == Some(0));
-    let quiet = Log {
-        base: State { program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new(), left: false },
-        rest: vec![Entry { at: 5, change: Change::Enter(Now { program: String::new(), processors: 0, memory: 0, still: String::new(), daemons: Vec::new() }) }],
-    };
-    assert!(log_text(&quiet) == "\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":false,\"daemons\":[]},\"log\":[{\"time\":5,\"enter\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"daemons\":[]}}]}");
-    let order = log_of("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"enter\":{},\"is\":{\"daemon\":1},\"note\":\"n\",\"leave\":true},{\"time\":2,\"is\":{\"daemon\":1},\"note\":\"n\",\"leave\":true},{\"time\":3,\"note\":\"n\",\"leave\":true},{\"time\":4,\"leave\":true}]}");
-    assert!(kind_of(&order.rest[0].change) == "enter");
-    assert!(kind_of(&order.rest[1].change) == "is");
-    assert!(kind_of(&order.rest[2].change) == "note");
-    assert!(kind_of(&order.rest[3].change) == "leave");
-    let raw = escaped_text();
-    assert!(quoted(raw) == escaped_json());
-    let special = escaped_log();
-    let expected = escaped_log_text();
-    assert!(log_text(&special) == expected);
-    let mut special_source = String::new();
-    special_source.push_str("{\"form\":1,");
-    special_source.push_str(expected);
-    let back_special = log_of(&special_source);
-    assert!(log_text(&back_special) == expected);
-    assert!(back_special.base.program == raw);
-    assert!(back_special.base.still == raw);
-    assert!(back_special.rest.len() == 5);
-    assert!(kind_of(&back_special.rest[0].change) == "enter");
-    assert!(kind_of(&back_special.rest[1].change) == "is");
-    assert!(kind_of(&back_special.rest[2].change) == "is");
-    assert!(kind_of(&back_special.rest[3].change) == "note");
-    assert!(kind_of(&back_special.rest[4].change) == "leave");
-    assert!(is_place(&back_special.rest[1].change) == Some(1));
-    drop(special);
-}
-
-fn home(name: &str, mine: &str) -> String {
-    let mut out = String::new();
-    out.push_str("{\"form\":1,\"name\":\"");
-    out.push_str(name);
-    out.push_str("\",\"mine\":");
-    out.push_str(mine);
-    out.push_str(",\"state\":");
-    out.push_str(state_above());
-    out.push_str(",\"log\":[]}\n");
-    out
+    let log = [
+        r#"{"time":60,"enter":{"program":"p\"2","still":"s\"2","ended":"e\"2","daemons":[{},{"work":"w\"2","step":"t\"2","title":"i\"2"}]}}"#,
+        r#"{"time":70,"is":{"daemon":2,"work":"w\"3","step":"t\"3","title":"i\"3"}}"#,
+        r#"{"time":80,"is":{"daemon":1}}"#,
+        r#"{"time":90,"note":{"still":"s\"4","ended":"e\"4"}}"#,
+        r#"{"time":95,"leave":true}"#,
+    ];
+    assert!(log_text(&Log { state: odd(), last }) == format!(r#""state":{},"log":[{}]}}"#, odd_text(), log.join(",")));
+    assert!(log_text(&Log::new()) == r#""state":{"program":"","still":"","ended":"","left":true,"daemons":[]},"log":[]}"#);
 }
 
 fn what_a_home_keeps() {
-    let source = home("attic-0123456789abcdef", "[\"ab\",\"cd\"]");
-    let own = own_of(&source);
-    assert!(own.name == "attic-0123456789abcdef");
-    assert!(own.mine == vec!["ab".to_string(), "cd".to_string()]);
+    let own = Own { name: "attic\"1".to_string(), number: 7, log: Log { state: odd(), last: vec![Entry { at: 95, change: Change::Leave }] } };
+    let source = format!("{{\"form\":1,\"name\":\"attic\\\"1\",\"number\":7,\"state\":{}}}\n", odd_text());
     assert!(write_own(&own) == source);
-    let empty_source = home("attic-0123456789abcdef", "[]");
-    let empty = own_of(&empty_source);
-    assert!(empty.mine.is_empty());
-    assert!(write_own(&empty) == empty_source);
-    let long = repeated("a", 300);
-    let long_source = home(&long, "[]");
-    let long_own = own_of(&long_source);
-    assert!(long_own.name == long);
-    assert!(long_own.name.chars().count() == 300);
-    assert!(write_own(&long_own) == long_source);
-    assert!(quoted("a\"b\\c\nd") == "\"a\\\"b\\\\c\\nd\"");
-    let carried = own_of("{\"form\":1,\"name\":\"n\",\"mine\":[],\"state\":{\"left\":true},\"log\":[{\"time\":7,\"note\":\"why\"}]}");
-    assert!(log_text(&carried.log) == "\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":true,\"daemons\":[]},\"log\":[{\"time\":7,\"note\":\"why\"}]}");
-    let raw = escaped_text();
-    let special = Own {
-        name: raw.to_string(),
-        mine: vec![raw.to_string(), "plain".to_string()],
-        log: escaped_log(),
-    };
-    let special_text = escaped_own_text();
-    assert!(write_own(&special) == special_text);
-    let back_special = own_of(special_text);
-    assert!(back_special.name == raw);
-    assert!(back_special.mine.len() == 2);
-    assert!(back_special.mine[0] == raw);
-    assert!(back_special.mine[1] == "plain");
-    assert!(write_own(&back_special) == special_text);
-    assert!(log_text(&back_special.log) == escaped_log_text());
-    assert!(back_special.log.rest.len() == 5);
-    assert!(kind_of(&back_special.log.rest[0].change) == "enter");
-    assert!(kind_of(&back_special.log.rest[1].change) == "is");
-    assert!(kind_of(&back_special.log.rest[2].change) == "is");
-    assert!(kind_of(&back_special.log.rest[3].change) == "note");
-    assert!(kind_of(&back_special.log.rest[4].change) == "leave");
-    assert!(is_place(&back_special.log.rest[1].change) == Some(1));
-    drop(special);
-    drop(back_special);
-    drop(own);
-    drop(empty);
-    drop(long_own);
-    drop(carried);
-}
-
-fn board_settings(board: &str) -> String {
-    let mut out = String::new();
-    out.push_str("{\"board\":\"");
-    out.push_str(board);
-    out.push_str("\"}");
-    out
+    let back = read_own(&source).unwrap();
+    assert!(back.name == "attic\"1");
+    assert!(back.number == 7);
+    assert!(back.log.last.is_empty());
+    assert!(write_own(&back) == source);
 }
 
 fn what_a_person_sets() {
-    let empty = settings_of("{}");
-    assert!(empty.board == "");
-    assert!(empty.label == "");
-    assert!(empty.port == 8471);
-    let set = settings_of("{\"board\":\"https://example.com/a/b.git\",\"label\":\"Attic\",\"port\":80,\"more\":1}");
-    assert!(set.board == "https://example.com/a/b.git");
-    assert!(set.label == "Attic");
-    assert!(set.port == 80);
-    let zero = settings_of("{\"port\":0}");
-    assert!(zero.port == 8471);
-    for board in ["/a@b/c", "https://example.com/a@b", "a@b.c:d"] {
-        assert!(settings_of(&board_settings(board)).board == board);
-    }
-    let login = "the address of the board has a login in it. git has its own, so take it out";
-    for board in ["https://me@example.com/a", "https://me:x@example.com", "file://x@"] {
-        settings_refused(&board_settings(board), login);
-    }
-    drop(empty);
+    let set = read_settings(r#"{"board":"https://example.com/a/b.git","label":"Attic","port":80,"more":1}"#).unwrap();
+    assert!((set.board.as_str(), set.label.as_str(), set.port) == ("https://example.com/a/b.git", "Attic", 80));
     drop(set);
-    drop(zero);
+    for (source, port) in [(r#"{"board":"/b.git"}"#, 8471), (r#"{"board":"/b.git","port":0}"#, 8471), (r#"{"board":"/b.git","port":65535}"#, 65535)] {
+        let set = read_settings(source).unwrap();
+        assert!((set.board.as_str(), set.label.as_str(), set.port) == ("/b.git", "", port));
+    }
+    assert!(read_settings(r#"{"board":"/b.git","port":65536}"#).err() == Some("port is more than 65535".to_string()));
+    for source in ["{}", r#"{"board":""}"#] {
+        assert!(read_settings(source).err() == Some("this names no board".to_string()));
+    }
+    for board in ["/a@b/c", "https://example.com/a@b", "a@b.c:d"] {
+        assert!(read_settings(&format!(r#"{{"board":"{board}"}}"#)).unwrap().board == board);
+    }
+    for board in ["https://me@example.com/a", "https://me:x@example.com", "file://x@"] {
+        let why = "the address of the board has a login in it. git has its own, so take it out";
+        assert!(read_settings(&format!(r#"{{"board":"{board}"}}"#)).err() == Some(why.to_string()));
+    }
 }
 
 fn long_texts_and_many_daemons() {
-    let two = repeated("é", 200);
-    let three = repeated("é", 201);
-    let mut source = String::new();
-    source.push_str("{\"form\":1,\"still\":\"");
-    source.push_str(&two);
-    source.push_str("\"}");
-    assert!(now_of(&source).still == two);
-    let mut over = String::new();
-    over.push_str("{\"form\":1,\"still\":\"");
-    over.push_str(&three);
-    over.push_str("\"}");
-    assert!(now_of(&over).still == two);
-    let mut hundred = String::new();
-    hundred.push_str("{\"form\":1,\"daemons\":[");
-    hundred.push_str(&empty_daemons(100));
-    hundred.push_str("]}");
-    assert!(now_of(&hundred).daemons.len() == 100);
-    let mut many = String::new();
-    many.push_str("{\"form\":1,\"daemons\":[");
-    many.push_str(&empty_daemons(101));
-    many.push_str("]}");
-    now_refused(&many, "daemons has more than 100 items");
-    now_refused("{\"form\":1,\"daemons\":{}}", "daemons isn't a list");
-    let first = repeated("a", 200);
-    let big = repeated("a", 200000);
-    let mut huge = String::new();
-    huge.push_str("{\"form\":1,\"program\":\"");
-    huge.push_str(&big);
-    huge.push_str("\"}");
-    let parsed = now_of(&huge);
-    assert!(parsed.program == first);
+    let (most, more) = ("é".repeat(200), "é".repeat(201));
+    for source in [&most, &more] {
+        assert!(now_of(&format!(r#"{{"form":1,"program":"{source}"}}"#)) == format!("{most} /  /  / "));
+        assert!(now_of(&format!(r#"{{"form":1,"still":"{source}"}}"#)) == format!(" / {most} /  / "));
+        assert!(now_of(&format!(r#"{{"form":1,"daemons":[{{"work":"{source}"}}]}}"#)) == format!(" /  /  / {most}||"));
+        assert!(now_of(&format!(r#"{{"form":1,"daemons":[{{"work":"w","step":"{source}"}}]}}"#)) == format!(" /  /  / w|{most}|"));
+        assert!(now_of(&format!(r#"{{"form":1,"daemons":[{{"work":"w","title":"{source}"}}]}}"#)) == format!(" /  /  / w||{most}"));
+    }
+    let (most, more) = ("é".repeat(4000), "é".repeat(4001));
+    for source in [&most, &more] {
+        assert!(now_of(&format!(r#"{{"form":1,"ended":"{source}"}}"#)) == format!(" /  / {most} / "));
+    }
+    let daemons = |count: usize| format!(r#"{{"form":1,"daemons":[{}]}}"#, vec!["{}"; count].join(","));
+    assert!(read_now(&daemons(100)).unwrap().daemons.len() == 100);
+    assert!(read_now(&daemons(101)).err() == Some("daemons has more than 100 items".to_string()));
 }
 
 fn each_name_has_its_kind() {
-    now_refused("{\"form\":1,\"program\":7}", "program isn't a text");
-    now_refused("{\"form\":1,\"still\":7}", "still isn't a text");
-    now_refused("{\"form\":1,\"processors\":\"x\"}", "processors isn't a whole number");
-    now_refused("{\"form\":1,\"memory\":\"x\"}", "memory isn't a whole number");
-    now_refused("{\"form\":1,\"daemons\":[{\"work\":7}]}", "work isn't a text");
-    now_refused("{\"form\":1,\"daemons\":[{\"ended\":7}]}", "ended isn't a text");
-    now_refused("{\"form\":1,\"daemons\":[{\"work\":\"w\",\"step\":7}]}", "step isn't a text");
-    now_refused("{\"form\":1,\"daemons\":[{\"work\":\"w\",\"title\":7}]}", "title isn't a text");
-    now_refused("{\"form\":1,\"daemons\":[{},7]}", "a daemon isn't an object");
-    log_refused("{\"form\":1,\"state\":{\"program\":7},\"log\":[]}", "program isn't a text");
-    log_refused("{\"form\":1,\"state\":{\"still\":7},\"log\":[]}", "still isn't a text");
-    log_refused("{\"form\":1,\"state\":{\"processors\":\"x\"},\"log\":[]}", "processors isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{\"memory\":\"x\"},\"log\":[]}", "memory isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{\"daemons\":[{\"work\":7}]},\"log\":[]}", "work isn't a text");
-    log_refused("{\"form\":1,\"state\":{\"daemons\":[{\"ended\":7}]},\"log\":[]}", "ended isn't a text");
-    log_refused("{\"form\":1,\"state\":{\"daemons\":[{\"ended\":\"\",\"since\":\"x\"}]},\"log\":[]}", "since isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{\"daemons\":[{\"ended\":\"\",\"began\":\"x\"}]},\"log\":[]}", "began isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"note\":7}]}", "note isn't a text");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":\"x\"}]}", "time isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"enter\":{\"program\":7}}]}", "program isn't a text");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"enter\":{\"memory\":\"x\"}}]}", "memory isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"is\":{\"daemon\":1,\"work\":7}}]}", "work isn't a text");
-    log_refused("{\"form\":1,\"state\":{\"daemons\":[{\"ended\":\"\"},{\"ended\":\"\",\"since\":\"x\"}]},\"log\":[]}", "since isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"leave\":true},7]}", "a transaction isn't an object");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"leave\":true},{\"time\":\"x\"}]}", "time isn't a whole number");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"leave\":true},{\"time\":1}]}", "a transaction is of no known kind");
-    log_refused("{\"form\":1,\"state\":7,\"log\":[]}", "state isn't an object");
-    log_refused("{\"form\":1,\"state\":{},\"log\":[{\"time\":1,\"is\":{\"daemon\":\"x\",\"ended\":\"\"}}]}", "daemon isn't a whole number");
-    own_refused("{\"form\":1,\"state\":{},\"mine\":[7]}", "mine isn't a list of texts");
-    own_refused("{\"form\":1,\"state\":{},\"mine\":[],\"name\":7}", "name isn't a text");
-    settings_refused("{\"board\":7}", "board isn't a text");
-    settings_refused("{\"label\":7}", "label isn't a text");
-    settings_refused("{\"port\":\"x\"}", "port isn't a whole number");
+    for (source, why) in [
+        (r#"{"form":1,"program":7}"#, "program isn't a text"),
+        (r#"{"form":1,"still":7}"#, "still isn't a text"),
+        (r#"{"form":1,"ended":7}"#, "ended isn't a text"),
+        (r#"{"form":1,"daemons":7}"#, "daemons isn't a list"),
+        (r#"{"form":1,"daemons":[7]}"#, "a daemon isn't an object"),
+        (r#"{"form":1,"daemons":[{},7]}"#, "a daemon isn't an object"),
+        (r#"{"form":1,"daemons":[{"work":7}]}"#, "work isn't a text"),
+        (r#"{"form":1,"daemons":[{},{"work":7}]}"#, "work isn't a text"),
+        (r#"{"form":1,"daemons":[{"work":"w","step":7}]}"#, "step isn't a text"),
+        (r#"{"form":1,"daemons":[{"work":"w","title":7}]}"#, "title isn't a text"),
+    ] {
+        assert!(read_now(source).err() == Some(why.to_string()));
+    }
+    for (source, why) in [
+        (r#"{"form":1,"state":7}"#, "state isn't an object"),
+        (r#"{"form":1,"state":{"program":7}}"#, "program isn't a text"),
+        (r#"{"form":1,"state":{"still":7}}"#, "still isn't a text"),
+        (r#"{"form":1,"state":{"ended":7}}"#, "ended isn't a text"),
+        (r#"{"form":1,"state":{"left":0}}"#, "left isn't true or false"),
+        (r#"{"form":1,"state":{"daemons":[{"work":7}]}}"#, "work isn't a text"),
+        (r#"{"form":1,"state":{"daemons":[{"since":"x"}]}}"#, "since isn't a whole number"),
+        (r#"{"form":1,"state":{"daemons":[{"began":"x"}]}}"#, "began isn't a whole number"),
+    ] {
+        assert!(read_state(source).err() == Some(why.to_string()));
+    }
+    assert!(read_own(r#"{"form":1,"name":7,"state":{}}"#).err() == Some("name isn't a text".to_string()));
+    assert!(read_own(r#"{"form":1,"number":"x","state":{}}"#).err() == Some("number isn't a whole number".to_string()));
+    assert!(read_settings(r#"{"board":7}"#).err() == Some("board isn't a text".to_string()));
+    assert!(read_settings(r#"{"board":"/b.git","label":7}"#).err() == Some("label isn't a text".to_string()));
+    assert!(read_settings(r#"{"board":"/b.git","port":"x"}"#).err() == Some("port isn't a whole number".to_string()));
 }
 
 fn other_texts_are_refused() {
-    let now_cases = [
+    for (source, why) in [
         ("", "byte 0: a value is missing"),
-        ("{\"form\":1,\"daemons\":[", "byte 21: a value is missing"),
+        (r#"{"form":1,"daemons":["#, "byte 21: a value is missing"),
         ("[]", "this isn't an object"),
+        ("true", "this isn't an object"),
         ("{}", "this has form 0, and this program knows form 1"),
-        ("{\"form\":2,\"daemons\":7}", "this has form 2, and this program knows form 1"),
-        ("{\"form\":\"1\"}", "form isn't a whole number"),
-        ("{\"form\":1,\"program\":7}", "program isn't a text"),
-        ("{\"form\":1,\"memory\":-1}", "memory isn't a whole number"),
-        ("{\"form\":1,\"daemons\":{}}", "daemons isn't a list"),
-        ("{\"form\":1,\"daemons\":[7]}", "a daemon isn't an object"),
-    ];
-    for (source, reason) in now_cases {
-        now_refused(source, reason);
+        (r#"{"form":2}"#, "this has form 2, and this program knows form 1"),
+        (r#"{"form":"1"}"#, "form isn't a whole number"),
+    ] {
+        assert!(read_now(source).err() == Some(why.to_string()));
+        assert!(read_state(source).err() == Some(why.to_string()));
+        assert!(read_own(source).err() == Some(why.to_string()));
     }
-    let log_cases = [
-        ("[", "byte 1: a value is missing"),
-        ("{\"form\":3}", "this has form 3, and this program knows form 1"),
-        ("{\"form\":1,\"log\":[]}", "state isn't an object"),
-        ("{\"form\":1,\"state\":{\"left\":0}}", "left isn't true or false"),
-        ("{\"form\":1,\"state\":{\"daemons\":7}}", "daemons isn't a list"),
-        ("{\"form\":1,\"state\":{},\"log\":7}", "log isn't a list"),
-        ("{\"form\":1,\"state\":{},\"log\":[7]}", "a transaction isn't an object"),
-        ("{\"form\":1,\"state\":{},\"log\":[{\"time\":5}]}", "a transaction is of no known kind"),
-        ("{\"form\":1,\"state\":{},\"log\":[{\"leave\":false}]}", "a transaction is of no known kind"),
-        ("{\"form\":1,\"state\":{},\"log\":[{\"leave\":1}]}", "leave isn't true or false"),
-        ("{\"form\":1,\"state\":{},\"log\":[{\"enter\":7}]}", "enter isn't an object"),
-        ("{\"form\":1,\"state\":{},\"log\":[{\"is\":[]}]}", "is isn't an object"),
-    ];
-    for (source, reason) in log_cases {
-        log_refused(source, reason);
-    }
-    let own_cases = [
-        ("", "byte 0: a value is missing"),
-        ("{\"form\":2}", "this has form 2, and this program knows form 1"),
-        ("{\"form\":1,\"state\":{},\"mine\":7}", "mine isn't a list"),
-        ("{\"form\":1,\"state\":{},\"mine\":[\"ab\",7]}", "mine isn't a list of texts"),
-        ("{\"form\":1,\"state\":{},\"mine\":[],\"log\":7}", "log isn't a list"),
-        ("{\"form\":1,\"state\":{},\"mine\":[],\"log\":[7]}", "a transaction isn't an object"),
-        ("{\"form\":1,\"state\":{},\"mine\":[],\"log\":[{\"time\":5}]}", "a transaction is of no known kind"),
-        ("{\"form\":1,\"mine\":[]}", "state isn't an object"),
-    ];
-    for (source, reason) in own_cases {
-        own_refused(source, reason);
-    }
-    let settings_cases = [
-        ("{", "byte 1: a name is missing"),
-        ("[]", "this isn't an object"),
-        ("{\"port\":65536}", "port is more than 65535"),
-    ];
-    for (source, reason) in settings_cases {
-        settings_refused(source, reason);
-    }
+    assert!(read_state(r#"{"form":1}"#).err() == Some("state isn't an object".to_string()));
+    assert!(read_own(r#"{"form":1}"#).err() == Some("state isn't an object".to_string()));
+    assert!(read_settings("").err() == Some("byte 0: a value is missing".to_string()));
+    assert!(read_settings("[]").err() == Some("this isn't an object".to_string()));
 }

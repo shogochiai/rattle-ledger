@@ -6,7 +6,7 @@ from Rattle.core.specs.Lemmas.Auto use with_lists
 from Rattle.core.specs.Lemmas.Traits.Cmp use at_most_itself, at_most_trans, nat_total, text_total, then_total, total_on
 from Rattle.core.specs.Traits.Cmp use
     Equal, Greater, IsAtMost, IsTotalOrder, Less, Ordering, and_then, is_gt, nat_cmp, reversed, text_cmp, text_eq
-pub from Rattle.board.types use Beat, Packet, Voice
+pub from Rattle.board.types use Packet, Voice, Watch, Whose
 pub from Rattle.std.specs.Collections.BTree use entries
 from Rattle.std.specs.Collections.BTree use lookup, values
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, leb, length, ltb, max, not, refl, true, ℕ,
@@ -25,9 +25,9 @@ find name all = lookup (text_cmp name) all
 abbrev pub packets : List (Text × Packet) → List Packet
 packets all = values all
 
--- By the time, and at the same time by the line.
+-- By the number, and at the same number by the line.
 abbrev pub order : (one other : Packet) → Ordering
-order one other = and_then (nat_cmp one.at other.at) (text_cmp one.line other.line)
+order one other = and_then (nat_cmp one.number other.number) (text_cmp one.line other.line)
 
 abbrev pub is_newer : (it old : Packet) → Bool
 is_newer it old = is_gt (Some (order it old))
@@ -40,62 +40,28 @@ newest (Some old) it = cond (is_newer it old) it old
 abbrev pub after : (name : Text) → Option Packet → Packet → Option Packet
 after name old it = cond (text_eq name it.name) (Some (newest old it)) old
 
-abbrev pub clock_from : (newest now : ℕ) → List Packet → ℕ
-clock_from newest now [] = newest
-clock_from newest now (p ∷ rest) = clock_from (cond (leb p.sure now) (max p.sure newest) newest) now rest
-
-abbrev pub clock : (now : ℕ) → List Packet → ℕ
-clock now all = clock_from 0 now all
-
-abbrev pub voice : Packet → (clock : ℕ) → Voice
-voice p clock = cond p.left Voice.Left (cond (ltb 900 (clock - p.at)) Voice.Silent Voice.Here)
-
-abbrev pub is_past : Packet → (clock : ℕ) → Bool
-is_past p clock = ltb 604800 (clock - p.at)
-
-abbrev pub is_silent : Voice → Bool
-is_silent Voice.Silent = true
-is_silent Voice.Here = false
-is_silent Voice.Left = false
-
-abbrev pub is_here : Voice → Bool
-is_here Voice.Silent = false
-is_here Voice.Here = true
-is_here Voice.Left = false
-
-abbrev pub seems_silent : (now clock : ℕ) → List Packet → Bool
-seems_silent now clock [] = false
-seems_silent now clock (p ∷ rest) = (is_silent (voice p now) && is_here (voice p clock)) || seems_silent now clock rest
-
-abbrev pub signed : (at sure now : ℕ) → ℕ × ℕ
-signed at sure now = (max (at + 1) now, cond (leb 90 (now - at)) at sure)
-
 abbrev pub apart : (one other : ℕ) → ℕ
 apart one other = (one - other) + (other - one)
 
-abbrev pub gap : (news : Bool) → ℕ
-gap news = cond news 90 300
+abbrev pub voice : Packet → (now : ℕ) → Voice
+voice p now = cond p.left Voice.Left (cond (ltb 900 (apart now p.at)) Voice.Silent Voice.Here)
 
-abbrev pub next : (now pushed tried read : ℕ) (news : Bool) → Beat
-next now pushed tried read news = cond (leb (gap news) (apart now pushed) && leb 60 (apart now tried)) Beat.Push
-  (cond (leb 60 (apart now read)) Beat.Read Beat.Rest)
+abbrev pub is_due : (tried now : ℕ) → Bool
+is_due tried now = leb 60 (apart now tried)
+
+abbrev pub is_old : (at now : ℕ) → Bool
+is_old at now = leb 300 (apart now at)
 
 abbrev pub is_cut_off : (read now : ℕ) → Bool
-is_cut_off read now = ltb 300 (now - read)
+is_cut_off read now = ltb 300 (apart now read)
 
-abbrev pub among : Text → List Text → Bool
-among it [] = false
-among it (one ∷ rest) = text_eq one it || among it rest
+abbrev pub watched : Watch → (there now : ℕ) → Watch
+watched w there now = cond (eqb there w.number) w (record { number = there; since = now })
 
-abbrev pub is_twin : (there : Text) → (mine : List Text) → Bool
-is_twin there mine = not (eqb (length there) 0) && not (among there mine)
-
-abbrev pub without : Text → List Text → List Text
-without it [] = []
-without it (one ∷ rest) = cond (text_eq one it) (without it rest) (one ∷ without it rest)
-
-abbrev pub kept : (value : Text) → (mine : List Text) → List Text
-kept value mine = take 10 (value ∷ without value mine)
+-- `last` is the number of the newest packet that this home has signed.
+abbrev pub whose : Watch → (there last now : ℕ) → Whose
+whose w there last now = cond (leb there last) Whose.Mine (cond (leb w.number last) Whose.Unclear
+  (cond (eqb there w.number) (cond (ltb 480 (now - w.since)) Whose.Forgotten Whose.Unclear) Whose.Another))
 
 -- ---- Two that have read the same know the same
 
@@ -103,7 +69,7 @@ abbrev pub AtMost : (one other : Packet) → Type 0
 AtMost one other = IsAtMost order one other
 
 total : IsTotalOrder order
-total = then_total (total_on (λ p. p.at) nat_total) (total_on (λ p. p.line) text_total)
+total = then_total (total_on (λ p. p.number) nat_total) (total_on (λ p. p.line) text_total)
 
 -- The packets that a machine has taken in, the last one first, and what it knows from them.
 abbrev pub known : (name : Text) → List Packet → Option Packet
@@ -208,388 +174,205 @@ mod _ (reads : Text → Option Packet) where
           tie Equal e = e
           tie Greater e = absurd (g h (there h i) n e)
 
--- ---- The common clock
-
--- What is the newest time once this packet has been looked at.
-abbrev newer : (newest now : ℕ) → Packet → ℕ
-newer newest now p = cond (leb p.sure now) (max p.sure newest) newest
-
-clock_below : (bound newest now : ℕ) (all : List Packet) → newest ≤ bound → ((p : Packet) → Among p all → p.sure ≤ now → p.sure ≤ bound)
-    → clock_from newest now all ≤ bound
-clock_below bound newest now [] h each = h
-clock_below bound newest now (p ∷ rest) h each =
-    clock_below bound (newer newest now p) now rest (step (leb p.sure now) refl) (λ q i. each q (inr i))
-  where
-    step : (b : Bool) → leb p.sure now ≡ b → newer newest now p ≤ bound
-    step true e = let here : p.sure ≤ bound = each p (inl refl) (grind_qf e) in grind_qf (e, h, here)
-    step false e = grind_qf (e, h)
-
--- It is never ahead of the reader's own time.
-pub the_clock_is_not_ahead : (now : ℕ) (all : List Packet) → clock now all ≤ now
-the_clock_is_not_ahead now all = clock_below now 0 now all omega (λ p i h. h)
-
-clock_grows : (newest now : ℕ) (all : List Packet) → newest ≤ clock_from newest now all
-clock_grows newest now [] = omega
-clock_grows newest now (p ∷ rest) =
-    let here : newest ≤ newer newest now p = grind_qf in
-    omega (here, clock_grows (newer newest now p) now rest)
-
-clock_reaches : (newest now : ℕ) (p : Packet) (all : List Packet) → Among p all → p.sure ≤ now → p.sure ≤ clock_from newest now all
-clock_reaches newest now p [] i h = absurd i
-clock_reaches newest now p (q ∷ rest) (inl same) h =
-    let here : p.sure ≤ newer newest now q = grind_qf (same, h) in
-    omega (here, clock_grows (newer newest now q) now rest)
-clock_reaches newest now p (q ∷ rest) (inr i) h = clock_reaches (newer newest now q) now p rest i h
-
 -- ---- Who is called silent, and who isn't
 
-silent_is_late : (p : Packet) (clock : ℕ) → voice p clock ≡ Voice.Silent → p.at + 900 < clock
-silent_is_late p clock e = grind_qf e
+pub a_living_one_is_not_silent : (p : Packet) (now : ℕ) → p.at ≤ now + 900 → now ≤ p.at + 900 → voice p now ≢ Voice.Silent
+a_living_one_is_not_silent p now a h e = grind_qf (a, h, e)
 
--- Whatever the other packets say of the time: nobody is called silent whose last sign isn't 15 minutes old by the reader's own time.
-pub a_living_one_is_not_silent : (p : Packet) (now : ℕ) (all : List Packet) → now ≤ p.at + 900 → voice p (clock now all) ≢ Voice.Silent
-a_living_one_is_not_silent p now all h e = omega (h, silent_is_late p (clock now all) e, the_clock_is_not_ahead now all)
+pub a_silent_one_is_called_so : (p : Packet) (now : ℕ) → p.left ≡ false → p.at + 900 < now → voice p now ≡ Voice.Silent
+a_silent_one_is_called_so p now here late = grind_qf (here, late)
 
--- Of the packets that were made from the time `stop` to the time `end` the board took none. So `sure` is a time from before that, or one from
--- after it that is 90 seconds old: until everybody has had 90 seconds to get through again, the common clock stands still.
-pub an_outage_stops_the_clock : (stop end now : ℕ) (all : List Packet)
-    → ((p : Packet) → Among p all → (p.sure ≤ stop) ⊎ ((end ≤ p.sure) × (p.sure + 90 ≤ now))) → now < end + 90 → clock now all ≤ stop
-an_outage_stops_the_clock stop end now all each early = clock_below stop 0 now all omega before
-  where
-    before : (q : Packet) → Among q all → q.sure ≤ now → q.sure ≤ stop
-    before q i _ = go (each q i)
-      where
-        go : (q.sure ≤ stop) ⊎ ((end ≤ q.sure) × (q.sure + 90 ≤ now)) → q.sure ≤ stop
-        go (inl b) = b
-        go (inr (a, b)) = absurd (omega (a, b, early))
-
--- And nobody is called silent who was there when it began.
-pub an_outage_silences_nobody : (stop end now : ℕ) (all : List Packet)
-    → ((p : Packet) → Among p all → (p.sure ≤ stop) ⊎ ((end ≤ p.sure) × (p.sure + 90 ≤ now))) → now < end + 90
-    → (p : Packet) → stop ≤ p.at + 900 → voice p (clock now all) ≢ Voice.Silent
-an_outage_silences_nobody stop end now all each early p h e =
-    omega (h, silent_is_late p (clock now all) e, an_outage_stops_the_clock stop end now all each early)
-
--- Whoever hasn't said goodbye is called silent as soon as somebody's `sure` is 15 minutes past its last sign.
-pub a_silent_one_is_called_so : (p q : Packet) (now : ℕ) (all : List Packet) → p.left ≡ false → Among q all → q.sure ≤ now → p.at + 900 < q.sure
-    → voice p (clock now all) ≡ Voice.Silent
-a_silent_one_is_called_so p q now all here i h late =
-    let c : p.at + 900 < clock now all = omega (late, clock_reaches 0 now q all i h) in
-    grind_qf (here, c)
-
--- And as long as nobody's is, every home that sees by its own time that this one is silent has a reason to write.
-pub a_silent_one_is_a_reason_to_write : (p : Packet) (now clock : ℕ) (all : List Packet) → Among p all → p.left ≡ false → p.at + 900 < now
-    → clock ≤ p.at + 900 → seems_silent now clock all ≡ true
-a_silent_one_is_a_reason_to_write p now clock [] i here late early = absurd i
-a_silent_one_is_a_reason_to_write p now clock (q ∷ rest) (inl same) here late early = grind_qf (same, here, late, early)
-a_silent_one_is_a_reason_to_write p now clock (q ∷ rest) (inr i) here late early =
-    let later = a_silent_one_is_a_reason_to_write p now clock rest i here late early in
-    grind_qf later
-
--- ---- The two times of a packet
-
--- Each packet is greater than the one before it, and its `sure` is the time of an earlier one: so it never goes back, and it moves only if 90
--- seconds lie between two packets that the board took.
-pub each_packet_is_newer : (at sure now : ℕ) → sure ≤ at → (at < (signed at sure now).0) × ((signed at sure now).1 ≤ at) × (sure ≤ (signed at sure now).1)
-each_packet_is_newer at sure now h = grind_qf h
-
-pub sure_takes_two : (at sure now : ℕ) → (signed at sure now).1 ≢ sure → ((signed at sure now).1 ≡ at) × (at + 90 ≤ now)
-sure_takes_two at sure now n = grind_qf n
+-- Whatever time somebody wrote into it: a packet that nobody writes anew speaks for its machine for half an hour at most.
+pub no_packet_speaks_for_long : (p : Packet) (first now : ℕ) → voice p first ≡ Voice.Here → first + 1800 < now → voice p now ≡ Voice.Silent
+no_packet_speaks_for_long p first now here late = grind_qf (here, late)
 
 -- ---- When it is written and read
 
-pub not_too_often : (now pushed tried read : ℕ) (news : Bool) → pushed ≤ now → tried ≤ now → next now pushed tried read news ≡ Beat.Push
-    → (pushed + gap news ≤ now) × (tried + 60 ≤ now)
-not_too_often now pushed tried read news h i e = go news e
-  where
-    go : (news : Bool) → next now pushed tried read news ≡ Beat.Push → (pushed + gap news ≤ now) × (tried + 60 ≤ now)
-    go true e = grind_qf (h, i, e)
-    go false e = grind_qf (h, i, e)
-
--- A minute after the last look the board is read again: to write means to read first.
-pub it_reads_each_minute : (now pushed tried read : ℕ) (news : Bool) → read + 60 ≤ now → next now pushed tried read news ≢ Beat.Rest
-it_reads_each_minute now pushed tried read news h e = grind_qf (h, e)
-
 -- A home, second by second, while the board takes what is written. `own` is how many transactions it has, and `there` how many of them the
--- board has.
+-- board has. `pushed` is the time of its packet there, and `tried` that of its last look.
 pub record Home : Type 0 where
   pub now : ℕ
-  pub pushed : ℕ
-  pub sure : ℕ
   pub tried : ℕ
-  pub read : ℕ
+  pub pushed : ℕ
   pub own : ℕ
   pub there : ℕ
 
--- `quiet` is the time of the last sign of some other machine, and nobody else moves the common clock.
-abbrev pub has_news : (quiet : ℕ) → Home → Bool
-has_news quiet x = not (eqb x.own x.there) || (ltb 900 (x.now - quiet) && not (ltb 900 (x.sure - quiet)))
+abbrev pub has_news : Home → Bool
+has_news x = not (eqb x.own x.there)
 
-abbrev pub done : Home → Beat → Home
-done x Beat.Push = record x { pushed = (signed x.pushed x.sure x.now).0; sure = (signed x.pushed x.sure x.now).1; tried = x.now; read = x.now; there = x.own }
-done x Beat.Read = record x { read = x.now }
-done x Beat.Rest = x
+-- Once a minute it looks, and then it writes if there is news, or if its packet is old.
+abbrev pub turned : Home → Home
+turned x = cond (is_due x.tried x.now)
+  (cond (has_news x || is_old x.pushed x.now) (record x { tried = x.now; pushed = x.now; there = x.own }) (record x { tried = x.now })) x
 
 -- One second, in which so many transactions are added.
-abbrev pub ticked : Home → (more : ℕ) → Home
-ticked x more = record x { now = x.now + 1; own = x.own + more }
+abbrev pub second : Home → (more : ℕ) → Home
+second x more = turned (record x { now = x.now + 1; own = x.own + more })
 
-abbrev beat : (quiet : ℕ) → Home → (more : ℕ) → Beat
-beat quiet x more = next (x.now + 1) x.pushed x.tried x.read (has_news quiet (ticked x more))
-
-abbrev pub second : (quiet : ℕ) → Home → (more : ℕ) → Home
-second quiet x more = done (ticked x more) (beat quiet x more)
-
-abbrev pub seconds : (quiet : ℕ) → Home → List ℕ → Home
-seconds quiet x [] = x
-seconds quiet x (more ∷ rest) = seconds quiet (second quiet x more) rest
+abbrev pub seconds : Home → List ℕ → Home
+seconds x [] = x
+seconds x (more ∷ rest) = seconds (second x more) rest
 
 abbrev pub IsSane : Home → Type 0
-IsSane x = (x.pushed ≤ x.now) × (x.tried ≤ x.now) × (x.sure ≤ x.pushed) × (x.there ≤ x.own)
+IsSane x = (x.tried ≤ x.now) × (x.pushed ≤ x.tried) × (x.there ≤ x.own)
 
-stays_sane : (quiet : ℕ) (x : Home) (more : ℕ) → IsSane x → IsSane (second quiet x more)
-stays_sane quiet x more (a, b, c, d) = go (beat quiet x more)
+-- What one second brings: nothing but the time, a look, or a look and a push.
+abbrev Second : Home → (more : ℕ) → Home → Type 0
+Second x more y = (y.now ≡ x.now + 1) × (y.own ≡ x.own + more) × (
+    ((x.now + 1 < x.tried + 60) × (y.tried ≡ x.tried) × (y.pushed ≡ x.pushed) × (y.there ≡ x.there))
+  ⊎ ((x.tried + 60 ≤ x.now + 1) × (y.tried ≡ x.now + 1) × (x.now + 1 < x.pushed + 300) × (y.pushed ≡ x.pushed) × (y.there ≡ x.own + more) × (x.there ≡ x.own + more))
+  ⊎ ((x.tried + 60 ≤ x.now + 1) × (y.tried ≡ x.now + 1) × (y.pushed ≡ x.now + 1) × (y.there ≡ x.own + more)))
+
+one_second : (x : Home) (more : ℕ) → IsSane x → Second x more (second x more)
+one_second x more (a, b, c) = go (is_due x.tried (x.now + 1)) refl (not (eqb (x.own + more) x.there) || is_old x.pushed (x.now + 1)) refl
   where
-    go : (it : Beat) → IsSane (done (ticked x more) it)
-    go Beat.Push = (grind_qf (a, b, c, d), grind_qf (a, b, c, d), grind_qf (a, b, c, d), grind_qf (a, b, c, d))
-    go Beat.Read = (omega a, omega b, c, omega d)
-    go Beat.Rest = (omega a, omega b, c, omega d)
+    go : (d : Bool) → is_due x.tried (x.now + 1) ≡ d → (n : Bool) → (not (eqb (x.own + more) x.there) || is_old x.pushed (x.now + 1)) ≡ n
+        → Second x more (second x more)
+    go false d n e = (grind_qf d, grind_qf d, inl (grind_qf (d, a), grind_qf d, grind_qf d, grind_qf d))
+    go true d false e = (grind_qf (d, e), grind_qf (d, e), inr (inl (grind_qf (d, a), grind_qf (d, e), grind_qf (e, a, b), grind_qf (d, e), grind_qf (d, e), grind_qf e)))
+    go true d true e = (grind_qf (d, e), grind_qf (d, e), inr (inr (grind_qf (d, a), grind_qf (d, e), grind_qf (d, e), grind_qf (d, e))))
 
-it_stays_there : (goal quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.there → goal ≤ (seconds quiet x all).there
-it_stays_there goal quiet x [] sane h = h
-it_stays_there goal quiet x (more ∷ rest) sane h =
-    it_stays_there goal quiet (second quiet x more) rest (stays_sane quiet x more sane) (go (beat quiet x more))
+pub stays_sane : (x : Home) (more : ℕ) → IsSane x → IsSane (second x more)
+stays_sane x more sane = go (one_second x more sane)
   where
-    go : (it : Beat) → goal ≤ (done (ticked x more) it).there
-    go Beat.Push = omega (h, sane.3)
-    go Beat.Read = h
-    go Beat.Rest = h
+    go : Second x more (second x more) → IsSane (second x more)
+    go (n, o, inl (l, t, p, h)) = (omega (n, t, sane.0), omega (t, p, sane.1), omega (o, h, sane.2))
+    go (n, o, inr (inl (l, t, q, p, h, k))) = (omega (n, t), omega (t, p, sane.0, sane.1), omega (o, h))
+    go (n, o, inr (inr (l, t, p, h))) = (omega (n, t), omega (t, p), omega (o, h))
 
--- Without a push nothing changes but the clock, and what is new comes on top.
-abbrev Rested : Home → (more : ℕ) → Home → Type 0
-Rested x more y = (y.pushed ≡ x.pushed) × (y.tried ≡ x.tried) × (y.sure ≡ x.sure) × (y.there ≡ x.there) × (y.own ≡ x.own + more) × (y.now ≡ x.now + 1)
-
-rested : (quiet : ℕ) (x : Home) (more : ℕ) → beat quiet x more ≢ Beat.Push → Rested x more (second quiet x more)
-rested quiet x more = go (beat quiet x more)
+-- A look comes a minute after the last one, and nothing is written more often than that.
+pub it_looks_each_minute : (x : Home) (more : ℕ) → IsSane x → x.tried + 60 ≤ x.now + 1 → (second x more).tried ≡ x.now + 1
+it_looks_each_minute x more sane h = go (one_second x more sane)
   where
-    go : (it : Beat) → it ≢ Beat.Push → Rested x more (done (ticked x more) it)
-    go Beat.Push n = absurd (n refl)
-    go Beat.Read n = (refl, refl, refl, refl, refl, refl)
-    go Beat.Rest n = (refl, refl, refl, refl, refl, refl)
+    go : Second x more (second x more) → (second x more).tried ≡ x.now + 1
+    go (_, _, inl (l, _, _, _)) = absurd (omega (l, h))
+    go (_, _, inr (inl (_, t, _, _, _, _))) = t
+    go (_, _, inr (inr (_, t, _, _))) = t
 
-not_due : (quiet : ℕ) (x : Home) (more : ℕ) → beat quiet x more ≢ Beat.Push
-    → (x.now + 1 < x.pushed + gap (has_news quiet (ticked x more))) ⊎ (x.now + 1 < x.tried + 60)
-not_due quiet x more n = go (has_news quiet (ticked x more)) n
+pub not_too_often : (x : Home) (more : ℕ) → IsSane x → (second x more).pushed ≢ x.pushed → x.pushed + 60 ≤ (second x more).pushed
+not_too_often x more sane n = go (one_second x more sane)
   where
-    go : (news : Bool) → next (x.now + 1) x.pushed x.tried x.read news ≢ Beat.Push → (x.now + 1 < x.pushed + gap news) ⊎ (x.now + 1 < x.tried + 60)
-    go true n = grind_qf n
-    go false n = grind_qf n
+    go : Second x more (second x more) → x.pushed + 60 ≤ (second x more).pushed
+    go (_, _, inl (_, _, p, _)) = absurd (n p)
+    go (_, _, inr (inl (_, _, _, p, _, _))) = absurd (n p)
+    go (_, _, inr (inr (l, _, p, _))) = omega (l, p, sane.1)
 
-is_push : (it : Beat) → (it ≡ Beat.Push) ⊎ (it ≢ Beat.Push)
-is_push Beat.Push = inl refl
-is_push Beat.Read = inr (λ e. grind_qf e)
-is_push Beat.Rest = inr (λ e. grind_qf e)
+it_stays_there : (goal : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.there → goal ≤ (seconds x all).there
+it_stays_there goal x [] sane h = h
+it_stays_there goal x (more ∷ rest) sane h = it_stays_there goal (second x more) rest (stays_sane x more sane) (go (one_second x more sane))
+  where
+    go : Second x more (second x more) → goal ≤ (second x more).there
+    go (_, _, inl (_, _, _, e)) = omega (h, e)
+    go (_, _, inr (inl (_, _, _, _, e, _))) = omega (h, e, sane.2)
+    go (_, _, inr (inr (_, _, _, e))) = omega (h, e, sane.2)
 
--- So many seconds from now a push is due at the latest, if two packets are at most `g` seconds apart.
-abbrev Due : (g : ℕ) → Home → (left : ℕ) → Type 0
-Due g x left = (x.pushed + g ≤ x.now + left) × (x.tried + 60 ≤ x.now + left)
-
-arrives : (goal quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.own → 1 ≤ length all → Due 90 x (length all)
-    → goal ≤ (seconds quiet x all).there
-arrives goal quiet x [] sane g one due = absurd (grind_qf one)
-arrives goal quiet x (more ∷ rest) sane g one (p, t) =
-    go (is_push (beat quiet x more)) (arrives goal quiet (second quiet x more) rest (stays_sane quiet x more sane))
+arrives : (goal : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.own → 1 ≤ length all → x.tried + 60 ≤ x.now + length all
+    → goal ≤ (seconds x all).there
+arrives goal x [] sane g one due = absurd (grind_qf one)
+arrives goal x (more ∷ rest) sane g one due =
+    go (one_second x more sane) (arrives goal (second x more) rest (stays_sane x more sane)) (it_stays_there goal (second x more) rest (stays_sane x more sane))
   where
     y : Home
-    y = second quiet x more
-    go : (beat quiet x more ≡ Beat.Push) ⊎ (beat quiet x more ≢ Beat.Push)
-        → (goal ≤ y.own → 1 ≤ length rest → Due 90 y (length rest) → goal ≤ (seconds quiet y rest).there) → goal ≤ (seconds quiet y rest).there
-    go (inl e) later =
-        it_stays_there goal quiet y rest (stays_sane quiet x more sane) (subst (λ it. goal ≤ (done (ticked x more) it).there) (sym e) omega)
-    go (inr n) later = by (eqb (x.own + more) x.there) refl (rested quiet x more n)
-      where
-        by : (b : Bool) → eqb (x.own + more) x.there ≡ b → Rested x more y → goal ≤ (seconds quiet y rest).there
-        by true e r = it_stays_there goal quiet y rest (stays_sane quiet x more sane) (grind_qf (e, r.3, g))
-        by false e (a, b, c, d, f, h) =
-            let soon : gap (has_news quiet (ticked x more)) ≡ 90 = grind_qf e in
-            let wait = subst (λ g. (x.now + 1 < x.pushed + g) ⊎ (x.now + 1 < x.tried + 60)) soon (not_due quiet x more n) in
-            later (omega (g, f)) (grind_qf (wait, p, t)) (grind_qf (a, h, p), grind_qf (b, h, t))
+    y = second x more
+    go : Second x more y → (goal ≤ y.own → 1 ≤ length rest → y.tried + 60 ≤ y.now + length rest → goal ≤ (seconds y rest).there)
+        → (goal ≤ y.there → goal ≤ (seconds y rest).there) → goal ≤ (seconds y rest).there
+    go (n, o, inl (l, t, p, h)) later now = later (omega (g, o)) (omega (l, due)) (omega (n, t, due))
+    go (n, o, inr (inl (_, _, _, _, h, _))) later now = now (omega (g, h))
+    go (n, o, inr (inr (_, _, _, h))) later now = now (omega (g, h))
 
--- Once the board takes what is written, all that has happened until now is there 90 seconds later, however long it took nothing before.
-pub what_happened_is_there_in_90_seconds : (quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → 90 ≤ length all → x.own ≤ (seconds quiet x all).there
-what_happened_is_there_in_90_seconds quiet x all sane h =
-    arrives x.own quiet x all sane omega omega (omega (h, sane.0), omega (h, sane.1))
+-- Once the board takes what is written, all that has happened until now is there a minute later, however long it took nothing before.
+pub what_happened_is_there_in_a_minute : (x : Home) (all : List ℕ) → IsSane x → 60 ≤ length all → x.own ≤ (seconds x all).there
+what_happened_is_there_in_a_minute x all sane h = arrives x.own x all sane omega omega (omega (h, sane.0))
 
-stays_sure : (bound quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → bound ≤ x.sure → bound ≤ (seconds quiet x all).sure
-stays_sure bound quiet x [] sane h = h
-stays_sure bound quiet x (more ∷ rest) sane h =
-    stays_sure bound quiet (second quiet x more) rest (stays_sane quiet x more sane) (go (beat quiet x more))
+stays_pushed : (goal : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.pushed → goal ≤ (seconds x all).pushed
+stays_pushed goal x [] sane h = h
+stays_pushed goal x (more ∷ rest) sane h = stays_pushed goal (second x more) rest (stays_sane x more sane) (go (one_second x more sane))
   where
-    go : (it : Beat) → bound ≤ (done (ticked x more) it).sure
-    go Beat.Push = grind_qf (h, sane.2)
-    go Beat.Read = h
-    go Beat.Rest = h
+    go : Second x more (second x more) → goal ≤ (second x more).pushed
+    go (_, _, inl (_, _, p, _)) = omega (h, p)
+    go (_, _, inr (inl (_, _, _, p, _, _))) = omega (h, p)
+    go (_, _, inr (inr (_, _, p, _))) = omega (h, p, sane.0, sane.1)
 
-pushed_now : (quiet : ℕ) (x : Home) (more : ℕ) → IsSane x → beat quiet x more ≡ Beat.Push
-    → ((second quiet x more).pushed ≡ x.now + 1) × ((second quiet x more).tried ≡ x.now + 1) × ((second quiet x more).sure ≡ x.pushed)
-      × ((second quiet x more).now ≡ x.now + 1)
-pushed_now quiet x more (a, b, c, d) e =
-    let (g, _) = not_too_often (x.now + 1) x.pushed x.tried x.read (has_news quiet (ticked x more)) omega omega e in
-    let late : x.pushed + 90 ≤ x.now + 1 = by (has_news quiet (ticked x more)) g in
-    subst (λ it. ((done (ticked x more) it).pushed ≡ x.now + 1) × ((done (ticked x more) it).tried ≡ x.now + 1) × ((done (ticked x more) it).sure ≡ x.pushed)
-      × ((done (ticked x more) it).now ≡ x.now + 1)) (sym e) (grind_qf a, refl, grind_qf late, refl)
+gives_a_sign : (goal : ℕ) (x : Home) (all : List ℕ) → IsSane x → goal ≤ x.now → 1 ≤ length all → x.tried + 60 ≤ x.now + length all
+    → x.pushed + 360 ≤ x.now + length all → goal ≤ (seconds x all).pushed
+gives_a_sign goal x [] sane g one due old = absurd (grind_qf one)
+gives_a_sign goal x (more ∷ rest) sane g one due old =
+    go (one_second x more sane) (gives_a_sign goal (second x more) rest (stays_sane x more sane)) (stays_pushed goal (second x more) rest (stays_sane x more sane))
   where
-    by : (news : Bool) → x.pushed + gap news ≤ x.now + 1 → x.pushed + 90 ≤ x.now + 1
-    by true g = g
-    by false g = omega g
+    y : Home
+    y = second x more
+    go : Second x more y
+        → (goal ≤ y.now → 1 ≤ length rest → y.tried + 60 ≤ y.now + length rest → y.pushed + 360 ≤ y.now + length rest → goal ≤ (seconds y rest).pushed)
+        → (goal ≤ y.pushed → goal ≤ (seconds y rest).pushed) → goal ≤ (seconds y rest).pushed
+    go (n, o, inl (l, t, p, h)) later now = later (omega (g, n)) (omega (l, due)) (omega (n, t, due)) (omega (n, p, old))
+    go (n, o, inr (inl (l, t, q, p, h, k))) later now = later (omega (g, n)) (omega (q, old)) (omega (n, t, q, old)) (omega (n, p, old))
+    go (n, o, inr (inr (l, t, p, h))) later now = now (omega (g, p))
 
--- When a time gets sure: one packet from after it has to be on the board, and then a second one. `g` is how far apart two packets are at most
--- as long as it isn't sure.
-mod _ (quiet bound g : ℕ) (prompt : (x : Home) (more : ℕ) → bound ≤ x.now + 1 → x.sure < bound → gap (has_news quiet (ticked x more)) ≤ g) where
-  waits_on : (x : Home) (more left : ℕ) → bound ≤ x.now + 1 → x.sure < bound → Due g x left → beat quiet x more ≢ Beat.Push → 2 ≤ left
-  waits_on x more left h l (p, t) n = go (not_due quiet x more n) (prompt x more h l)
-    where
-      go : (x.now + 1 < x.pushed + gap (has_news quiet (ticked x more))) ⊎ (x.now + 1 < x.tried + 60) → gap (has_news quiet (ticked x more)) ≤ g → 2 ≤ left
-      go (inl a) b = omega (a, b, p)
-      go (inr a) b = omega (a, t)
+-- A home that gets through gives a sign every six minutes, even if nothing ever happens.
+pub a_sign_each_six_minutes : (x : Home) (all : List ℕ) → IsSane x → 360 ≤ length all → x.now ≤ (seconds x all).pushed
+a_sign_each_six_minutes x all sane l = gives_a_sign x.now x all sane omega omega (omega (l, sane.0)) (omega (l, sane.0, sane.1))
 
-  second_one : (x : Home) (all : List ℕ) → IsSane x → bound ≤ x.pushed → 1 ≤ length all → Due g x (length all) → bound ≤ (seconds quiet x all).sure
-  second_one x [] sane h one due = absurd (grind_qf one)
-  second_one x (more ∷ rest) sane h one (p, t) =
-      go (leb bound x.sure) refl (is_push (beat quiet x more)) (second_one (second quiet x more) rest (stays_sane quiet x more sane))
-    where
-      y : Home
-      y = second quiet x more
-      go : (b : Bool) → leb bound x.sure ≡ b → (beat quiet x more ≡ Beat.Push) ⊎ (beat quiet x more ≢ Beat.Push)
-          → (bound ≤ y.pushed → 1 ≤ length rest → Due g y (length rest) → bound ≤ (seconds quiet y rest).sure) → bound ≤ (seconds quiet y rest).sure
-      go true e _ later = stays_sure bound quiet x (more ∷ rest) sane (grind_qf e)
-      go false e (inl push) later =
-          let (_, _, c, _) = pushed_now quiet x more sane push in
-          stays_sure bound quiet y rest (stays_sane quiet x more sane) (omega (c, h))
-      go false e (inr n) later =
-          let (a, b, _, _, _, f) = rested quiet x more n in
-          let two : 2 ≤ length (more ∷ rest) = waits_on x more (length (more ∷ rest)) (omega (h, sane.0)) (grind_qf e) (p, t) n in
-          later (omega (a, h)) (omega two) (omega (a, f, p), omega (b, f, t))
+-- So nobody whose knowledge of it is less than nine minutes behind calls it silent.
+pub who_gets_through_is_not_silent : (x : Home) (seen : List ℕ) (p : Packet) (now : ℕ) → IsSane x → 360 ≤ length seen
+    → (seconds x seen).pushed ≤ p.at → p.at ≤ now + 900 → now ≤ x.now + 900 → voice p now ≢ Voice.Silent
+who_gets_through_is_not_silent x seen p now sane l h ahead late =
+    a_living_one_is_not_silent p now ahead (omega (h, late, a_sign_each_six_minutes x seen sane l))
 
-  first_one : (left : ℕ) (x : Home) (all : List ℕ) → IsSane x → bound ≤ x.now + 1 → 1 ≤ left → Due g x left → 60 ≤ g → left + g ≤ length all
-      → bound ≤ (seconds quiet x all).sure
-  first_one left x [] sane h one due m l = absurd (omega (l, m))
-  first_one left x (more ∷ rest) sane h one (p, t) m l =
-      go (leb bound x.sure) refl (is_push (beat quiet x more)) (first_one (left - 1) (second quiet x more) rest (stays_sane quiet x more sane))
-    where
-      y : Home
-      y = second quiet x more
-      go : (b : Bool) → leb bound x.sure ≡ b → (beat quiet x more ≡ Beat.Push) ⊎ (beat quiet x more ≢ Beat.Push)
-          → (bound ≤ y.now + 1 → 1 ≤ left - 1 → Due g y (left - 1) → 60 ≤ g → (left - 1) + g ≤ length rest → bound ≤ (seconds quiet y rest).sure)
-          → bound ≤ (seconds quiet y rest).sure
-      go true e _ later = stays_sure bound quiet x (more ∷ rest) sane (grind_qf e)
-      go false e (inl push) later =
-          let (a, b, _, d) = pushed_now quiet x more sane push in
-          second_one y rest (stays_sane quiet x more sane) (omega (a, h)) (omega (l, one, m)) (omega (a, d, l, one), omega (b, d, l, one, m))
-      go false e (inr n) later =
-          let (a, b, _, _, _, f) = rested quiet x more n in
-          let two : 2 ≤ left = waits_on x more left h (grind_qf e) (p, t) n in
-          later (omega (f, h)) (omega two) (omega (a, f, p, two), omega (b, f, t, two)) m (omega (l, two))
+-- ---- One home for each key
 
--- Whoever ends without a word is called silent 18 minutes after its last sign at the latest, if one other home gets through: that long it
--- takes until a time that is more than 15 minutes later is sure. `quiet` is the time of that last sign.
-pub a_silent_one_is_called_so_in_time : (quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → quiet + 900 ≤ x.now → 180 ≤ length all
-    → quiet + 900 < (seconds quiet x all).sure
-a_silent_one_is_called_so_in_time quiet x all sane h l =
-    first_one quiet (suc (quiet + 900)) 90 prompt 90 x all sane omega omega (omega sane.0, omega sane.1) omega l
-  where
-    prompt : (x : Home) (more : ℕ) → suc (quiet + 900) ≤ x.now + 1 → x.sure < suc (quiet + 900) → gap (has_news quiet (ticked x more)) ≤ 90
-    prompt x more h l = let news : has_news quiet (ticked x more) ≡ true = grind_qf (h, l) in subst (λ n. gap n ≤ 90) (sym news) omega
+abbrev pub last_of : (signed : List Packet) → ℕ
+last_of [] = 0
+last_of (p ∷ before) = max p.number (last_of before)
 
--- And even if nothing ever happens, the common clock is never more than ten minutes behind while one home gets through.
-pub now_is_sure_in_ten_minutes : (quiet : ℕ) (x : Home) (all : List ℕ) → IsSane x → 600 ≤ length all → x.now ≤ (seconds quiet x all).sure
-now_is_sure_in_ten_minutes quiet x all sane l = first_one quiet x.now 300 prompt 300 x all sane omega omega (omega sane.0, omega sane.1) omega l
-  where
-    prompt : (y : Home) (more : ℕ) → x.now ≤ y.now + 1 → y.sure < x.now → gap (has_news quiet (ticked y more)) ≤ 300
-    prompt y more h l = by (has_news quiet (ticked y more))
-      where
-        by : (news : Bool) → gap news ≤ 300
-        by true = omega
-        by false = omega
+not_after : (all : List Packet) (p : Packet) → Among p all → p.number ≤ last_of all
+not_after [] p i = absurd i
+not_after (q ∷ before) p (inl same) = grind_qf same
+not_after (q ∷ before) p (inr i) = omega (not_after before p i)
 
--- ---- No twins
+-- Whatever gets lost, comes late, comes twice, or is put back by a person or with the whole board: as long as nobody else has the key, a packet
+-- in the own place is one that this home has signed, and it goes on. Nonsense is no packet.
+pub an_only_home_goes_on : (w : Watch) (signed : List Packet) (there : Packet) (now : ℕ) → Among there signed
+    → whose w there.number (last_of signed) now ≡ Whose.Mine
+an_only_home_goes_on w signed there now i = grind_qf (not_after signed there i)
 
--- A push names the value that it replaces, and the board takes it only if that is there.
-abbrev pub put : (there expects new : Text) → Text
-put there expects new = cond (text_eq there expects) new there
+is_newer_than_mine : (w : Watch) (there last now : ℕ) → whose w there last now ≡ Whose.Another → last < there
+is_newer_than_mine w there last now e = grind_qf e
 
-pub record Place : Type 0 where
-  pub there : Text
-  pub mine : List Text
+-- Of two homes with one key at most one gives it up, whatever each of them has seen before. Whoever does saw a packet of the other one that was
+-- newer than all of its own, and signs nothing more with that key.
+pub only_one_gives_way : (v w : Watch) (mine theirs : List Packet) (a b : Packet) (now later : ℕ) → Among a theirs → Among b mine
+    → whose v a.number (last_of mine) now ≡ Whose.Another → whose w b.number (last_of theirs) later ≡ Whose.Another → ⊥
+only_one_gives_way v w mine theirs a b now later i j e f =
+    omega (not_after theirs a i, not_after mine b j, is_newer_than_mine v a.number (last_of mine) now e, is_newer_than_mine w b.number (last_of theirs) later f)
 
-pub data Act : Type 0 where
-  -- To look at the place, and to keep what is there.
-  Looks : Act
-  -- To look, and to send a new value right after it. Whether it arrives, and when, shows later.
-  Sends : (new : Text) → Act
-  -- One of those that are kept arrives, maybe long after it was sent.
-  Arrives : (new : Text) → Act
-  -- Somebody empties the place.
-  Emptied : Act
+-- Whoever writes over the newest packet of another home is seen by it.
+pub it_is_seen : (w : Watch) (there last now : ℕ) → last < there → whose w there last now ≢ Whose.Mine
+it_is_seen w there last now h e = grind_qf (h, e)
 
-abbrev looked : Place → Place
-looked x = cond (among x.there x.mine) (record x { mine = kept x.there x.mine }) x
+-- Whoever has seen two such packets, one after the other, knows that somebody else works with its key.
+pub a_copy_gives_way : (w : Watch) (there last now : ℕ) → last < w.number → last < there → there ≢ w.number → whose w there last now ≡ Whose.Another
+a_copy_gives_way w there last now h i n = grind_qf (h, i, n)
 
-abbrev pub act : Place → Act → Place
-act x Looks = looked x
-act x (Sends new) = record x { mine = kept new (looked x).mine }
-act x (Arrives new) = cond (among new x.mine) (record x { there = new }) x
-act x Emptied = record x { there = [] }
+-- And it waits eight minutes for the second one. A home that gets through writes in less than that.
+pub it_waits_long_enough : (w : Watch) (there last now : ℕ) → now ≤ w.since + 480 → whose w there last now ≢ Whose.Forgotten
+it_waits_long_enough w there last now h e = grind_qf (h, e)
 
-abbrev pub acts : Place → List Act → Place
-acts x [] = x
-acts x (a ∷ rest) = acts (act x a) rest
+-- The looks at the own place as long as nobody writes there: each sees the same number.
+abbrev pub looks : Watch → (there : ℕ) → (times : List ℕ) → Watch
+looks w there [] = w
+looks w there (now ∷ rest) = looks (watched w there now) there rest
 
-pub ten_are_kept : (value : Text) (mine : List Text) → length (kept value mine) ≤ 10
-ten_are_kept value mine = grind lengths
+it_stays_so : (w : Watch) (there : ℕ) (times : List ℕ) → w.number ≡ there → looks w there times ≡ w
+it_stays_so w there [] same = refl
+it_stays_so w there (now ∷ rest) same = ap (λ v. looks v there rest) (grind_qf same) ∙ it_stays_so w there rest same
 
--- What a look has shown stands in front, and is still kept once another one was sent.
-kept_twice : (there new : Text) (mine : List Text) → among there (kept new (kept there mine)) ≡ true
-kept_twice there new mine = go (text_eq there new) refl
-  where
-    go : (b : Bool) → text_eq there new ≡ b → among there (kept new (kept there mine)) ≡ true
-    go true e = let same : text_eq new there ≡ true = subst (λ n. text_eq n there ≡ true) (same_name there new e) (name_itself there) in grind_qf same
-    go false e = grind_qf (e, name_itself there)
-
-one_act : (x : Place) (a : Act) → is_twin x.there x.mine ≡ false → is_twin (act x a).there (act x a).mine ≡ false
-one_act x Looks h = go (among x.there x.mine) refl
-  where
-    go : (b : Bool) → among x.there x.mine ≡ b → is_twin (looked x).there (looked x).mine ≡ false
-    go true e = grind_qf (e, name_itself x.there)
-    go false e = grind_qf (e, h)
-one_act x (Sends new) h = go (among x.there x.mine) refl
-  where
-    go : (b : Bool) → among x.there x.mine ≡ b → is_twin x.there (kept new (looked x).mine) ≡ false
-    go true e = grind_qf (e, kept_twice x.there new x.mine)
-    go false e = grind_qf (e, h)
-one_act x (Arrives new) h = grind_qf h
-one_act x Emptied h = refl
-
--- Whatever gets lost, comes late or is removed: a home that is the only one with its key never takes itself for a twin.
-pub an_only_home_is_no_twin : (x : Place) (all : List Act) → is_twin x.there x.mine ≡ false → is_twin (acts x all).there (acts x all).mine ≡ false
-an_only_home_is_no_twin x [] h = h
-an_only_home_is_no_twin x (a ∷ rest) h = an_only_home_is_no_twin (act x a) rest (one_act x a h)
-
-abbrev pub last : Text → List Text → Text
-last there [] = there
-last there (new ∷ rest) = last new rest
-
--- And of two homes with one key, one writes no more as soon as the other one has written: whatever the other one writes from then on, this one
--- sees that it is a twin, and of its pushes not a single one is taken.
-pub a_twin_writes_nothing : (there : Text) (mine others : List Text) (expects new : Text) → is_twin there mine ≡ true
-    → ((one : Text) → Among one others → is_twin one mine ≡ true) → (expects ≡ []) ⊎ (among expects mine ≡ true)
-    → (is_twin (last there others) mine ≡ true) × (put (last there others) expects new ≡ last there others)
-a_twin_writes_nothing there mine (one ∷ rest) expects new h each own =
-    a_twin_writes_nothing one mine rest expects new (each one (inl refl)) (λ o i. each o (inr i)) own
-a_twin_writes_nothing there mine [] expects new h each own = (h, go (text_eq there expects) refl own)
-  where
-    go : (b : Bool) → text_eq there expects ≡ b → (expects ≡ []) ⊎ (among expects mine ≡ true) → put there expects new ≡ there
-    go false e own = grind_qf e
-    go true e own =
-        let same : there ≡ expects = same_name there expects e in
-        absurd (elim own [ inl empty ↦ grind_qf (h, same, empty) | inr i ↦ grind_qf (h, same, i) ])
+-- A home that was put back from a copy of its files, or has lost them, never gives its key up as long as nobody else writes. Eight minutes after
+-- its first look it goes on from the packet that is there.
+pub a_restored_home_goes_on : (w : Watch) (there last first now : ℕ) (between : List ℕ) → w.number ≢ there → last < there
+    → (whose (looks (watched w there first) there between) there last now ≢ Whose.Another)
+      × (first + 480 < now → whose (looks (watched w there first) there between) there last now ≡ Whose.Forgotten)
+a_restored_home_goes_on w there last first now between n h =
+    let is : looks (watched w there first) there between ≡ record { number = there; since = first } =
+        let one : watched w there first ≡ record { number = there; since = first } = grind_qf n in
+        ap (λ v. looks v there between) one ∙ it_stays_so (record { number = there; since = first }) there between refl in
+    (λ e. grind_qf (is, e, h), λ l. grind_qf (is, h, l))

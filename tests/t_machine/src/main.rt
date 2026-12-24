@@ -1,6 +1,6 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-use machine::{Change, Daemon, Doing, Entry, Log, Now, State, diff};
+use machine::{Change, Doing, Log, Now, State, diff};
 
 fn main() {
     a_machine_enters();
@@ -11,102 +11,79 @@ fn main() {
     a_machine_without_daemons_stands_by();
     a_machine_leaves();
     each_difference_has_its_transaction();
-    old_transactions_are_folded();
+    the_newest_twenty_are_kept();
 }
 
 fn at(work: &str, step: &str, title: &str) -> Doing {
     Doing::At { work: work.to_string(), step: step.to_string(), title: title.to_string() }
 }
 
-fn free(ended: &str) -> Doing {
-    Doing::Free { ended: ended.to_string() }
-}
-
 fn now(program: &str, daemons: Vec<Doing>) -> Now {
-    Now { program: program.to_string(), processors: 8, memory: 16000, still: String::new(), daemons }
+    Now { program: program.to_string(), still: String::new(), ended: String::new(), daemons }
 }
 
-/// `WORK STEP (TITLE) SINCE BEGAN` or `free (ENDED) SINCE BEGAN`.
-fn told(state: &State) -> Vec<String> {
-    let mut all = Vec::new();
-    for it in &state.daemons {
-        let what = match &it.doing {
-            Doing::At { work, step, title } => format!("{work} {step} ({title})"),
-            Doing::Free { ended } => format!("free ({ended})"),
-        };
-        all.push(format!("{what} {} {}", it.since, it.began));
-    }
-    all
-}
-
-/// What a daemon is at, without its times.
+/// `WORK STEP (TITLE)`, or `free`.
 fn doing_text(doing: &Doing) -> String {
     match doing {
         Doing::At { work, step, title } => format!("{work} {step} ({title})"),
-        Doing::Free { ended } => format!("free ({ended})"),
+        Doing::Free => "free".to_string(),
     }
+}
+
+/// What each daemon is at, with `since` and `began` behind it.
+fn told(state: &State) -> Vec<String> {
+    state.daemons.iter().map(|it| format!("{} {} {}", doing_text(&it.doing), it.since, it.began)).collect()
 }
 
 /// The kind of a transaction, with what it says.
 fn named(change: &Change) -> String {
     match change {
         Change::Enter(now) => {
-            let mut daemons = String::new();
-            for (i, doing) in now.daemons.iter().enumerate() {
-                if i > 0 {
-                    daemons.push_str("; ");
-                }
-                daemons.push_str(&doing_text(doing));
-            }
-            format!("enter {} {} {} ({}) [{}]", now.program, now.processors, now.memory, now.still, daemons)
+            let daemons: Vec<String> = now.daemons.iter().map(doing_text).collect();
+            format!("enter {} ({}) ({}) [{}]", now.program, now.still, now.ended, daemons.join("; "))
         }
         Change::Is(daemon, doing) => format!("{daemon} {}", doing_text(doing)),
-        Change::Note(still) => format!("still ({still})"),
+        Change::Note { still, ended } => format!("still ({still}) ended ({ended})"),
         Change::Leave => "leave".to_string(),
     }
 }
 
 fn names(changes: &[Change]) -> Vec<String> {
-    let mut all = Vec::new();
-    for change in changes {
-        all.push(named(change));
-    }
-    all
+    changes.iter().map(named).collect()
 }
 
 fn written(log: &Log) -> Vec<String> {
-    let mut all = Vec::new();
-    for entry in &log.rest {
-        all.push(format!("{} {}", entry.at, named(&entry.change)));
-    }
-    all
+    log.last.iter().map(|it| format!("{} {}", it.at, named(&it.change))).collect()
 }
 
 fn a_machine_enters() {
     let mut log = Log::new();
-    assert!(log.state().left);
-    assert!(log.take_in(100, &now("a 1", vec![at("w 1", "plan", "One"), free("")])));
-    let state = log.state();
-    assert!(state.program == "a 1");
-    assert!(state.processors == 8);
-    assert!(state.memory == 16000);
-    assert!(state.still == "");
-    assert!(!state.left);
-    assert!(told(&state) == vec!["w 1 plan (One) 100 100", "free () 100 100"]);
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One); free ()]"]);
+    assert!(log.state.left);
+    assert!(written(&log).is_empty());
+    let mut says = now("a 1", vec![at("w 1", "plan", "One"), Doing::Free]);
+    says.still = "no room".to_string();
+    says.ended = "w 0 is done".to_string();
+    assert!(log.take_in(100, &says));
+    assert!(log.state.program == "a 1");
+    assert!(log.state.still == "no room");
+    assert!(log.state.ended == "w 0 is done");
+    assert!(!log.state.left);
+    assert!(told(&log.state) == vec!["w 1 plan (One) 100 100", "free 100 100"]);
+    assert!(written(&log) == vec!["100 enter a 1 (no room) (w 0 is done) [w 1 plan (One); free]"]);
 }
 
 fn only_differences_are_told() {
     let mut log = Log::new();
-    assert!(log.take_in(100, &now("a 1", vec![at("w 1", "plan", "One"), free("")])));
-    assert!(!log.take_in(110, &now("a 1", vec![at("w 1", "plan", "One"), free("")])));
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One); free ()]"]);
+    assert!(log.take_in(100, &now("a 1", vec![at("w 1", "plan", "One"), Doing::Free])));
+    assert!(!log.take_in(110, &now("a 1", vec![at("w 1", "plan", "One"), Doing::Free])));
+    assert!(written(&log) == vec!["100 enter a 1 () () [w 1 plan (One); free]"]);
+    assert!(told(&log.state) == vec!["w 1 plan (One) 100 100", "free 100 100"]);
     assert!(log.take_in(120, &now("a 1", vec![at("w 1", "plan", "One"), at("w 2", "plan", "Two")])));
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One); free ()]", "120 1 w 2 plan (Two)"]);
-    assert!(told(&log.state()) == vec!["w 1 plan (One) 100 100", "w 2 plan (Two) 120 120"]);
-    assert!(log.take_in(130, &now("a 1", vec![free("w 1 is done"), at("w 2", "write", "Two")])));
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One); free ()]", "120 1 w 2 plan (Two)", "130 0 free (w 1 is done)", "130 1 w 2 write (Two)"]);
-    assert!(told(&log.state()) == vec!["free (w 1 is done) 130 130", "w 2 write (Two) 130 120"]);
+    assert!(written(&log) == vec!["100 enter a 1 () () [w 1 plan (One); free]", "120 1 w 2 plan (Two)"]);
+    assert!(told(&log.state) == vec!["w 1 plan (One) 100 100", "w 2 plan (Two) 120 120"]);
+    assert!(log.take_in(130, &now("a 1", vec![Doing::Free, at("w 2", "write", "Two")])));
+    assert!(written(&log) == vec!["100 enter a 1 () () [w 1 plan (One); free]", "120 1 w 2 plan (Two)", "130 0 free", "130 1 w 2 write (Two)"]);
+    assert!(told(&log.state) == vec!["free 130 130", "w 2 write (Two) 130 120"]);
 }
 
 fn a_daemon_keeps_its_times() {
@@ -116,45 +93,52 @@ fn a_daemon_keeps_its_times() {
         (110, at("w 1", "write", "One"), "w 1 write (One) 110 100"),
         (120, at("w 1", "write", "Eins"), "w 1 write (Eins) 110 100"),
         (130, at("w 2", "write", "Two"), "w 2 write (Two) 130 130"),
-        (140, free("w 2 waits"), "free (w 2 waits) 140 140"),
-        (150, free("w 2 is done"), "free (w 2 is done) 140 140"),
+        (140, Doing::Free, "free 140 140"),
+        (150, Doing::Free, "free 140 140"),
         (160, at("w 2", "write", "Two"), "w 2 write (Two) 160 160"),
         (170, at("w 2", "write", "Two"), "w 2 write (Two) 160 160"),
     ];
     for (time, doing, is) in steps {
         log.take_in(time, &now("a 1", vec![doing]));
-        assert!(told(&log.state()) == vec![is]);
+        assert!(told(&log.state) == vec![is]);
     }
-    let mut state = log.state();
+    let mut state = log.state.clone();
     state.apply(180, &Change::Is(0, at("w 2", "write", "Two")));
     assert!(told(&state) == vec!["w 2 write (Two) 160 160"]);
-    state.apply(190, &Change::Is(1, free("")));
+    state.apply(190, &Change::Is(1, Doing::Free));
     assert!(told(&state) == vec!["w 2 write (Two) 160 160"]);
 }
 
 fn a_machine_enters_again() {
     let mut log = Log::new();
-    log.take_in(100, &now("a 1", vec![at("w 1", "plan", "One"), at("w 2", "plan", "Two"), free("")]));
-    log.take_in(200, &now("a 2", vec![at("w 1", "plan", "One"), at("w 2", "write", "Two"), free("w 3 is done"), free("")]));
-    assert!(log.state().program == "a 2");
-    let four = vec!["w 1 plan (One) 100 100", "w 2 write (Two) 200 100", "free (w 3 is done) 100 100", "free () 200 200"];
-    assert!(told(&log.state()) == four);
+    log.take_in(100, &now("a 1", vec![at("w 1", "plan", "One"), at("w 2", "plan", "Two"), Doing::Free]));
+    log.take_in(200, &now("a 2", vec![at("w 1", "plan", "One"), at("w 2", "write", "Two"), Doing::Free, Doing::Free]));
+    assert!(log.state.program == "a 2");
+    assert!(told(&log.state) == vec!["w 1 plan (One) 100 100", "w 2 write (Two) 200 100", "free 100 100", "free 200 200"]);
     log.take_in(300, &now("a 2", vec![at("w 1", "plan", "One")]));
-    assert!(told(&log.state()) == vec!["w 1 plan (One) 100 100"]);
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One); w 2 plan (Two); free ()]", "200 enter a 2 8 16000 () [w 1 plan (One); w 2 write (Two); free (w 3 is done); free ()]", "300 enter a 2 8 16000 () [w 1 plan (One)]"]);
+    assert!(told(&log.state) == vec!["w 1 plan (One) 100 100"]);
+    assert!(written(&log) == vec![
+        "100 enter a 1 () () [w 1 plan (One); w 2 plan (Two); free]",
+        "200 enter a 2 () () [w 1 plan (One); w 2 write (Two); free; free]",
+        "300 enter a 2 () () [w 1 plan (One)]",
+    ]);
 }
 
 fn a_machine_stands_still_and_goes_on() {
     let mut log = Log::new();
-    let mut says = now("a 1", vec![free("")]);
+    let mut says = now("a 1", vec![Doing::Free]);
     log.take_in(100, &says);
     says.still = "no room".to_string();
     assert!(log.take_in(110, &says));
-    assert!(log.state().still == "no room");
+    assert!(log.state.still == "no room");
     says.still = String::new();
+    says.ended = "w 1 is done".to_string();
     assert!(log.take_in(120, &says));
-    assert!(log.state().still == "");
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [free ()]", "110 still (no room)", "120 still ()"]);
+    assert!(log.state.still == "");
+    assert!(log.state.ended == "w 1 is done");
+    assert!(!log.take_in(130, &says));
+    assert!(told(&log.state) == vec!["free 100 100"]);
+    assert!(written(&log) == vec!["100 enter a 1 () () [free]", "110 still (no room) ended ()", "120 still () ended (w 1 is done)"]);
 }
 
 fn a_machine_without_daemons_stands_by() {
@@ -164,9 +148,11 @@ fn a_machine_without_daemons_stands_by() {
     assert!(!log.take_in(110, &says));
     says.still = "no room".to_string();
     assert!(log.take_in(120, &says));
-    assert!(written(&log) == vec!["100 enter  8 16000 () []", "120 still (no room)"]);
-    assert!(!log.state().left);
-    assert!(told(&log.state()).is_empty());
+    says.ended = "w 1 is done".to_string();
+    assert!(log.take_in(130, &says));
+    assert!(written(&log) == vec!["100 enter  () () []", "120 still (no room) ended ()", "130 still (no room) ended (w 1 is done)"]);
+    assert!(!log.state.left);
+    assert!(told(&log.state).is_empty());
 }
 
 fn a_machine_leaves() {
@@ -174,64 +160,62 @@ fn a_machine_leaves() {
     let says = now("a 1", vec![at("w 1", "plan", "One")]);
     log.take_in(100, &says);
     log.add(110, Change::Leave);
-    assert!(log.state().left);
-    assert!(log.state().program == "a 1");
-    assert!(told(&log.state()).is_empty());
+    assert!(log.state.left);
+    assert!(log.state.program == "a 1");
+    assert!(told(&log.state).is_empty());
     assert!(log.take_in(120, &says));
-    assert!(!log.state().left);
-    assert!(told(&log.state()) == vec!["w 1 plan (One) 120 120"]);
-    assert!(written(&log) == vec!["100 enter a 1 8 16000 () [w 1 plan (One)]", "110 leave", "120 enter a 1 8 16000 () [w 1 plan (One)]"]);
+    assert!(!log.state.left);
+    assert!(told(&log.state) == vec!["w 1 plan (One) 120 120"]);
+    assert!(written(&log) == vec!["100 enter a 1 () () [w 1 plan (One)]", "110 leave", "120 enter a 1 () () [w 1 plan (One)]"]);
 }
 
 fn each_difference_has_its_transaction() {
-    let mut state = Log::new().state();
-    let says = now("a 1", vec![at("w 1", "plan", "One"), free("w 2 is done"), free("")]);
-    assert!(names(&diff(&state, &says)) == vec!["enter a 1 8 16000 () [w 1 plan (One); free (w 2 is done); free ()]"]);
-    state.apply(100, &Change::Enter(says));
-    let mut other = now("a 1", vec![at("w 1", "plan", "One"), free("w 2 is done"), free("")]);
-    assert!(names(&diff(&state, &other)).is_empty());
-    other.daemons = vec![at("w 3", "plan", "Three"), free("w 2 waits"), at("w 2", "plan", "Two")];
+    let mut state = Log::new().state;
+    let whole = || now("a 1", vec![at("w 1", "plan", "One"), Doing::Free, Doing::Free]);
+    assert!(names(&diff(&state, &whole())) == vec!["enter a 1 () () [w 1 plan (One); free; free]"]);
+    state.apply(100, &Change::Enter(whole()));
+    assert!(names(&diff(&state, &whole())).is_empty());
+    let mut other = whole();
+    other.daemons = vec![at("w 3", "plan", "Three"), Doing::Free, at("w 2", "plan", "Two")];
     other.still = "no room".to_string();
-    assert!(names(&diff(&state, &other)) == vec!["0 w 3 plan (Three)", "1 free (w 2 waits)", "2 w 2 plan (Two)", "still (no room)"]);
-    other.daemons = vec![at("w 1", "write", "One"), free("w 2 is done"), free("")];
-    other.still = String::new();
-    assert!(names(&diff(&state, &other)) == vec!["0 w 1 write (One)"]);
-    other.daemons = vec![at("w 1", "plan", "Eins"), free("w 2 is done"), free("")];
-    assert!(names(&diff(&state, &other)) == vec!["0 w 1 plan (Eins)"]);
-    other.daemons = vec![at("w 9", "plan", "One"), free("w 2 is done"), free("")];
-    assert!(names(&diff(&state, &other)) == vec!["0 w 9 plan (One)"]);
-    other.daemons = vec![free(""), free("w 2 is done"), free("")];
-    assert!(names(&diff(&state, &other)) == vec!["0 free ()"]);
-    other.daemons = vec![at("w 1", "plan", "One"), free("w 2 is done")];
-    assert!(names(&diff(&state, &other)) == vec!["enter a 1 8 16000 () [w 1 plan (One); free (w 2 is done)]"]);
-    other.daemons = vec![at("w 1", "plan", "One"), free("w 2 is done"), free("")];
-    other.processors = 4;
-    other.still = "no room".to_string();
-    assert!(names(&diff(&state, &other)) == vec!["enter a 1 4 16000 (no room) [w 1 plan (One); free (w 2 is done); free ()]"]);
-    other.processors = 8;
-    other.still = String::new();
-    other.memory = 8000;
-    assert!(names(&diff(&state, &other)) == vec!["enter a 1 8 8000 () [w 1 plan (One); free (w 2 is done); free ()]"]);
-    other.memory = 16000;
+    assert!(names(&diff(&state, &other)) == vec!["0 w 3 plan (Three)", "2 w 2 plan (Two)", "still (no room) ended ()"]);
+    for (doing, is) in [
+        (at("w 1", "write", "One"), "0 w 1 write (One)"),
+        (at("w 1", "plan", "Eins"), "0 w 1 plan (Eins)"),
+        (at("w 9", "plan", "One"), "0 w 9 plan (One)"),
+        (Doing::Free, "0 free"),
+    ] {
+        other = whole();
+        other.daemons[0] = doing;
+        assert!(names(&diff(&state, &other)) == vec![is]);
+    }
+    other = whole();
+    other.ended = "w 0 is done".to_string();
+    assert!(names(&diff(&state, &other)) == vec!["still () ended (w 0 is done)"]);
+    other = whole();
+    other.daemons.remove(2);
+    assert!(names(&diff(&state, &other)) == vec!["enter a 1 () () [w 1 plan (One); free]"]);
+    other = whole();
     other.program = "a 2".to_string();
-    assert!(names(&diff(&state, &other)) == vec!["enter a 2 8 16000 () [w 1 plan (One); free (w 2 is done); free ()]"]);
-    other.program = "a 1".to_string();
+    other.still = "no room".to_string();
+    assert!(names(&diff(&state, &other)) == vec!["enter a 2 (no room) () [w 1 plan (One); free; free]"]);
     state.apply(110, &Change::Leave);
-    assert!(names(&diff(&state, &other)) == vec!["enter a 1 8 16000 () [w 1 plan (One); free (w 2 is done); free ()]"]);
+    assert!(names(&diff(&state, &whole())) == vec!["enter a 1 () () [w 1 plan (One); free; free]"]);
 }
 
-fn old_transactions_are_folded() {
+fn the_newest_twenty_are_kept() {
     let mut log = Log::new();
-    let mut whole = Log::new().state();
+    let mut whole = Log::new().state;
     for i in 1..31 {
         let step = format!("step {i}");
-        let change = if i == 1 { Change::Enter(now("a 1", vec![free("")])) } else { Change::Is(0, at("w 1", &step, "One")) };
+        let change = if i == 1 { Change::Enter(now("a 1", vec![Doing::Free])) } else { Change::Is(0, at("w 1", &step, "One")) };
         whole.apply(i, &change);
         log.add(i, change);
-        assert!(log.rest.len() as u64 == i.min(20));
-        assert!(told(&log.state()) == told(&whole));
+        assert!(log.last.len() as u64 == i.min(20));
+        assert!(told(&log.state) == told(&whole));
     }
-    assert!(told(&log.base) == vec!["w 1 step 10 (One) 10 2"]);
-    assert!(log.rest[0].at == 11);
-    assert!(told(&log.state()) == vec!["w 1 step 30 (One) 30 2"]);
+    assert!(told(&log.state) == vec!["w 1 step 30 (One) 30 2"]);
+    let written = written(&log);
+    assert!(written.first().is_some_and(|it| it == "11 0 w 1 step 11 (One)"));
+    assert!(written.last().is_some_and(|it| it == "30 0 w 1 step 30 (One)"));
 }

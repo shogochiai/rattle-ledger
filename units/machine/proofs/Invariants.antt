@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.machine.crate.given use diff-given, renewed-given, impl-Log-state-given, impl-Log-take_in-given
+from Rattle.machine.crate.given use diff-given, renewed-given, impl-Log-take_in-given
 use Rattle.machine.specs.Machine as specs
 from RattleGenerated.Prelude use length, ◌++◌, ◌≡◌
 from native.List use drop
@@ -19,9 +19,6 @@ diff = record {
         ≡ specs.turns 0 it.x.now.daemons it.now.now.daemons)
       × (length it.x.now.daemons ≡ length it.now.now.daemons);
 }
-
-abbrev pub impl-Log-state {𝓁} : impl-Log-state-given {𝓁, _}
-impl-Log-state = record { loop-it = λ it. specs.fold it.state it.it-iterator ≡ specs.state it.self.now; }
 
 abbrev pub impl-Log-take_in {𝓁} : impl-Log-take_in-given {𝓁, _}
 impl-Log-take_in = record {

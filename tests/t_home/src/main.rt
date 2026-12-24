@@ -1,14 +1,11 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-
-use base64::{decode_url, encode_url};
-use home::{key, lock, make_page_key, megabytes, new_key, own, page_key, read, replace, said, settings, size};
-use machine::{Daemon, Doing, Now, State};
+use home::{Ear, key, lock, make_page_key, new_key, own, page_key, random, read, replace, said, settings};
+use machine::{Daemon, Doing, State};
 use mldsa::Private;
 use std::fs::{self, File};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::time::{Duration, SystemTime};
-use texts::write_own;
 
 fn main() {
     one_process_at_a_time();
@@ -19,342 +16,267 @@ fn main() {
     a_key_is_made_once();
     what_the_last_start_left();
     the_key_of_the_page();
-    how_large_a_machine_is();
     what_its_program_says();
     a_program_that_is_silent();
     a_file_that_cant_be_read();
 }
 
-fn fresh_home(name: &str) -> String {
-    let root = format!("/tmp/t_home-{}", std::process::id());
-    let home = format!("{root}/{name}");
-    let _ = fs::remove_dir_all(&home);
+/// A new home with nothing in it.
+fn made(name: &str) -> String {
+    let home = format!("/tmp/t_home-{name}");
     fs::create_dir_all(&home).unwrap();
     home
 }
 
-fn clear_home(home: &str) {
-    fs::remove_dir_all(home).unwrap();
-}
-
-fn is_dir_error(home: &str, name: &str) -> Option<String> {
-    Some(format!("{home}/{name}: Is a directory (os error 21)"))
-}
-
-fn only_entry(home: &str) -> String {
-    let mut names: Vec<String> = Vec::new();
-    for entry in fs::read_dir(home).unwrap() {
-        let entry = entry.unwrap();
-        names.push(entry.file_name().as_os_str().to_string_lossy().to_string());
-    }
-    assert!(names.len() == 1);
-    names.remove(0)
-}
-
-fn now_text(now: &Now) -> String {
-    let mut parts = Vec::new();
-    for doing in &now.daemons {
-        parts.push(match doing {
-            Doing::At { work, step, title } => format!("at|{work}|{step}|{title}"),
-            Doing::Free { ended } => format!("free|{ended}"),
-        });
-    }
-    format!("{}|{}|{}|{}|{}", now.program, now.processors, now.memory, now.still, parts.join(","))
-}
-
-fn last_state() -> State {
-    State {
-        program: "builder 1".to_string(),
-        processors: 4,
-        memory: 8,
-        still: "old".to_string(),
-        left: false,
-        daemons: vec![Daemon {
-            doing: Doing::At {
-                work: "shop 1".to_string(),
-                step: "building".to_string(),
-                title: "the attic".to_string(),
-            },
-            since: 10,
-            began: 20,
-        }],
-    }
-}
-
-fn set_written(home: &str, name: &str, seconds: u64) {
-    let file = File::open(format!("{home}/{name}")).unwrap();
-    let time = SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)).unwrap();
-    file.set_modified(time).unwrap();
-}
-
-fn set_written_time(home: &str, name: &str, time: SystemTime) {
-    let file = File::open(format!("{home}/{name}")).unwrap();
-    file.set_modified(time).unwrap();
+/// The names of all that is in the home.
+fn all_in(home: &str) -> Vec<String> {
+    fs::read_dir(home).unwrap().map(|it| it.unwrap().file_name().to_string_lossy().to_string()).collect()
 }
 
 fn one_process_at_a_time() {
-    let home = fresh_home("one_process_at_a_time");
+    let home = made("lock");
     let first = lock(&home);
     assert!(first.is_ok());
     let held = File::open(&home).unwrap();
     assert!(held.try_lock().is_err());
-    let second = lock(&home);
-    assert!(second.err() == Some(format!("another process works with {home}")));
+    assert!(lock(&home).err() == Some(format!("another process works with {home}")));
     drop(first);
     assert!(held.try_lock().is_ok());
     drop(held);
-    let third = lock(&home);
-    assert!(third.is_ok());
-    drop(third);
-    let missing = format!("{home}/gone");
-    assert!(lock(&missing).err() == Some(format!("{missing}: No such file or directory (os error 2)")));
-    clear_home(&home);
+    assert!(lock(&home).is_ok());
+    assert!(lock(&format!("{home}/gone")).err() == Some(format!("{home}/gone: No such file or directory (os error 2)")));
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn a_file_is_replaced() {
-    let home = fresh_home("a_file_is_replaced");
+    let home = made("replace");
     assert!(read(&home, "x") == Ok(None));
-    let first = vec![b'o', b'n', b'e', 0xff];
-    assert!(replace(&home, "x", &first) == Ok(()));
-    assert!(read(&home, "x") == Ok(Some(first.clone())));
-    assert!(replace(&home, "x", b"two") == Ok(()));
-    assert!(read(&home, "x") == Ok(Some(b"two".to_vec())));
-    let mode = fs::metadata(format!("{home}/x")).unwrap().permissions().mode() & 0o777;
-    assert!(mode == 0o600);
-    assert!(only_entry(&home) == "x");
-    let pending = format!("{home}/x.new");
-    File::create(&pending).unwrap();
-    fs::set_permissions(&pending, fs::Permissions::from_mode(0o600)).unwrap();
-    let pending_inode = fs::metadata(&pending).unwrap().ino();
+    for bytes in [b"one\xff".to_vec(), b"two".to_vec()] {
+        assert!(replace(&home, "x", &bytes) == Ok(()));
+        assert!(read(&home, "x") == Ok(Some(bytes)));
+        assert!(all_in(&home) == vec!["x"]);
+        assert!(fs::metadata(format!("{home}/x")).unwrap().permissions().mode() & 0o777 == 0o600);
+    }
+    fs::write(format!("{home}/x.new"), "").unwrap();
+    let pending = fs::metadata(format!("{home}/x.new")).unwrap().ino();
     assert!(replace(&home, "x", b"three") == Ok(()));
+    assert!(fs::metadata(format!("{home}/x")).unwrap().ino() == pending);
     assert!(read(&home, "x") == Ok(Some(b"three".to_vec())));
-    assert!(fs::metadata(format!("{home}/x")).unwrap().ino() == pending_inode);
-    assert!(only_entry(&home) == "x");
-    let invalid = vec![b'a', 0xff, b'b'];
-    assert!(replace(&home, "page-key", &invalid) == Ok(()));
-    assert!(page_key(&home) == Ok("a\u{fffd}b".to_string()));
-    clear_home(&home);
+    assert!(replace(&home, "page-key", b"a\xff") == Ok(()));
+    assert!(page_key(&home) == Ok("a\u{fffd}".to_string()));
+    fs::remove_dir_all(&home).unwrap();
+    let sync = made("sync");
+    fs::create_dir_all(format!("{sync}/dir/inner")).unwrap();
+    symlink("dir", format!("{sync}/link")).unwrap();
+    let home = format!("{sync}/link/inner");
+    let name = "../../link";
+    assert!(replace(&home, name, b"bytes").err() == Some(format!("{home}/{name}: Not a directory (os error 20)")));
+    assert!(fs::read(format!("{sync}/link")).unwrap() == b"bytes".to_vec());
+    fs::remove_dir_all(&sync).unwrap();
 }
 
 fn what_cant_be_read_or_written() {
-    let home = fresh_home("what_cant_be_read_or_written");
-    fs::create_dir(format!("{home}/x")).unwrap();
-    assert!(read(&home, "x").err() == is_dir_error(&home, "x"));
-    assert!(replace(&home, "x", b"data").err() == is_dir_error(&home, "x"));
-    assert!(replace(&home, "no/x", b"data").err() == Some(format!("{home}/no/x: No such file or directory (os error 2)")));
-    for name in ["key", "own.json", "page-key", "settings.json"] {
+    let home = made("folders");
+    let is_folder = |name: &str| Some(format!("{home}/{name}: Is a directory (os error 21)"));
+    for name in ["x", "key", "own.json", "page-key", "settings.json"] {
         fs::create_dir(format!("{home}/{name}")).unwrap();
     }
-    assert!(key(&home).err() == is_dir_error(&home, "key"));
-    assert!(new_key(&home).err() == is_dir_error(&home, "key"));
-    assert!(own(&home).err() == is_dir_error(&home, "own.json"));
-    assert!(page_key(&home).err() == is_dir_error(&home, "page-key"));
-    assert!(make_page_key(&home).err() == is_dir_error(&home, "page-key"));
-    assert!(settings(&home).err() == is_dir_error(&home, "settings.json"));
-    clear_home(&home);
+    assert!(read(&home, "x").err() == is_folder("x"));
+    assert!(replace(&home, "x", b"data").err() == is_folder("x"));
+    assert!(replace(&home, "no/x", b"data").err() == Some(format!("{home}/no/x: No such file or directory (os error 2)")));
+    assert!(key(&home).err() == is_folder("key"));
+    assert!(new_key(&home).err() == is_folder("key"));
+    assert!(own(&home).err() == is_folder("own.json"));
+    assert!(page_key(&home).err() == is_folder("page-key"));
+    assert!(make_page_key(&home).err() == is_folder("page-key"));
+    assert!(settings(&home).err() == is_folder("settings.json"));
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn a_disk_that_takes_nothing() {
-    let home = fresh_home("a_disk_that_takes_nothing");
+    let home = made("full");
     assert!(replace(&home, "x", b"old") == Ok(()));
-    let new_x = format!("{home}/x.new");
-    symlink("/dev/full", &new_x).unwrap();
-    assert!(replace(&home, "x", b"new").err() == Some(format!("{home}/x: No space left on device (os error 28)")));
-    assert!(read(&home, "x") == Ok(Some(b"old".to_vec())));
-    fs::remove_file(&new_x).unwrap();
-    symlink("/dev/null", &new_x).unwrap();
-    assert!(replace(&home, "x", b"new").err() == Some(format!("{home}/x: Invalid argument (os error 22)")));
-    assert!(read(&home, "x") == Ok(Some(b"old".to_vec())));
-    fs::remove_file(&new_x).unwrap();
+    for (disk, why) in [("/dev/full", "No space left on device (os error 28)"), ("/dev/null", "Invalid argument (os error 22)")] {
+        symlink(disk, format!("{home}/x.new")).unwrap();
+        assert!(replace(&home, "x", b"new").err() == Some(format!("{home}/x: {why}")));
+        assert!(read(&home, "x") == Ok(Some(b"old".to_vec())));
+        fs::remove_file(format!("{home}/x.new")).unwrap();
+    }
     fs::create_dir(format!("{home}/page-key.new")).unwrap();
-    assert!(make_page_key(&home).err() == is_dir_error(&home, "page-key"));
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o300)).unwrap();
-    assert!(replace(&home, "x", b"newer").err() == Some(format!("{home}: Permission denied (os error 13)")));
-    fs::set_permissions(&home, fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(read(&home, "x") == Ok(Some(b"newer".to_vec())));
-    clear_home(&home);
+    assert!(make_page_key(&home).err() == Some(format!("{home}/page-key: Is a directory (os error 21)")));
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn what_a_person_sets() {
-    let home = fresh_home("what_a_person_sets");
-    let empty = settings(&home).unwrap();
+    let home = made("settings");
     let host = fs::read_to_string("/proc/sys/kernel/hostname").unwrap();
-    assert!(empty.board == "");
-    assert!(empty.label == host.trim_end_matches('\n'));
-    assert!(empty.port == 8471);
-    assert!(replace(&home, "settings.json", b"{\"board\":\"/b.git\",\"label\":\"Attic\",\"port\":80}") == Ok(()));
-    let set = settings(&home).unwrap();
-    assert!(set.board == "/b.git");
-    assert!(set.label == "Attic");
-    assert!(set.port == 80);
-    assert!(replace(&home, "settings.json", b"{\"board\":\"/b.git\",\"label\":\"\",\"port\":80}") == Ok(()));
-    let empty_label = settings(&home).unwrap();
-    assert!(empty_label.board == "/b.git");
-    assert!(empty_label.label == host.trim_end_matches('\n'));
-    assert!(empty_label.port == 80);
-    assert!(replace(&home, "settings.json", b"{\"board\":7}") == Ok(()));
+    assert!(settings(&home).err() == Some("settings.json: this names no board".to_string()));
+    for (text, label, port) in [
+        (r#"{"board":"/b.git","label":"Attic","port":80}"#, "Attic", 80),
+        (r#"{"board":"/b.git","label":"","port":80}"#, host.trim(), 80),
+        (r#"{"board":"/b.git"}"#, host.trim(), 8471),
+    ] {
+        fs::write(format!("{home}/settings.json"), text).unwrap();
+        let set = settings(&home).unwrap();
+        assert!((set.board.as_str(), set.label.as_str(), set.port) == ("/b.git", label, port));
+    }
+    fs::write(format!("{home}/settings.json"), r#"{"board":7}"#).unwrap();
     assert!(settings(&home).err() == Some("settings.json: board isn't a text".to_string()));
-    clear_home(&home);
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn a_key_is_made_once() {
-    let home = fresh_home("a_key_is_made_once");
+    let home = made("key");
+    let public = |key: &Private| key.public().bytes().to_vec();
+    let kept = |home: &str| Private::new(&<[u8; 32]>::try_from(read(home, "key").unwrap().unwrap().as_slice()).unwrap());
     let first = key(&home).unwrap();
-    let first_public = first.public().bytes().to_vec();
-    let first_bytes = read(&home, "key").unwrap().unwrap();
-    assert!(first_bytes.len() == 32);
-    let first_seed: [u8; 32] = std::array::from_fn(|i| first_bytes.get(i).copied().unwrap_or(0));
-    assert!(first.public().bytes() == Private::new(&first_seed).public().bytes());
-    let second = key(&home).unwrap();
-    assert!(second.public().bytes() == first_public.as_slice());
-    let another = new_key(&home).unwrap();
-    assert!(another.public().bytes() != first_public.as_slice());
-    assert!(read(&home, "key").unwrap().unwrap().len() == 32);
-    let after = key(&home).unwrap();
-    assert!(after.public().bytes() == another.public().bytes());
-    assert!(replace(&home, "key", &[7u8; 31]) == Ok(()));
-    let replaced = key(&home).unwrap();
-    let seven = Private::new(&[7u8; 32]);
-    assert!(replaced.public().bytes() != after.public().bytes());
-    assert!(replaced.public().bytes() != seven.public().bytes());
-    assert!(read(&home, "key").unwrap().unwrap().len() == 32);
-    let stayed = key(&home).unwrap();
-    assert!(stayed.public().bytes() == replaced.public().bytes());
-    assert!(replace(&home, "key", &[7u8; 32]) == Ok(()));
-    let fixed = key(&home).unwrap();
-    assert!(fixed.public().bytes() == seven.public().bytes());
-    let spread: [u8; 32] = std::array::from_fn(|i| (i as u8) + 1);
-    assert!(replace(&home, "key", &spread) == Ok(()));
-    let spread_key = key(&home).unwrap();
-    assert!(spread_key.public().bytes() == Private::new(&spread).public().bytes());
-    assert!(spread_key.public().bytes() != seven.public().bytes());
-    fs::remove_file(format!("{home}/key")).unwrap();
-    let fresh = key(&home).unwrap();
-    assert!(read(&home, "key").unwrap().unwrap().len() == 32);
-    assert!(fresh.public().bytes() != first_public.as_slice());
-    assert!(fresh.public().bytes() != spread_key.public().bytes());
-    clear_home(&home);
-}
-
-fn empty_own_text() -> &'static str {
-    "{\"form\":1,\"name\":\"\",\"mine\":[],\"state\":{\"program\":\"\",\"processors\":0,\"memory\":0,\"still\":\"\",\"left\":true,\"daemons\":[]},\"log\":[]}\n"
+    assert!(public(&kept(&home)) == public(&first));
+    assert!(public(&key(&home).unwrap()) == public(&first));
+    let second = new_key(&home).unwrap();
+    assert!(public(&second) != public(&first));
+    assert!(public(&key(&home).unwrap()) == public(&second));
+    let bytes: Vec<u8> = (1..33).collect();
+    fs::write(format!("{home}/key"), &bytes).unwrap();
+    assert!(public(&key(&home).unwrap()) == public(&Private::new(&<[u8; 32]>::try_from(bytes.as_slice()).unwrap())));
+    for odd in [vec![7u8; 31], vec![7; 33], Vec::new()] {
+        fs::write(format!("{home}/key"), &odd).unwrap();
+        let third = key(&home).unwrap();
+        assert!(read(&home, "key") != Ok(Some(odd)));
+        assert!(public(&kept(&home)) == public(&third));
+        assert!(public(&third) != public(&second));
+    }
+    assert!(random() != random());
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn what_the_last_start_left() {
-    let home = fresh_home("what_the_last_start_left");
-    let missing = own(&home).unwrap();
-    assert!(write_own(&missing) == empty_own_text());
-    let complete = "{\"form\":1,\"name\":\"attic-1\",\"mine\":[\"ab\"],\"state\":{\"left\":true},\"log\":[]}\n";
-    let cut = complete.get(..complete.len().saturating_sub(2)).unwrap();
-    assert!(replace(&home, "own.json", cut.as_bytes()) == Ok(()));
-    let broken = own(&home).unwrap();
-    assert!(write_own(&broken) == empty_own_text());
-    assert!(replace(&home, "own.json", complete.as_bytes()) == Ok(()));
-    let kept = own(&home).unwrap();
-    assert!(kept.name == "attic-1");
-    assert!(kept.mine == vec!["ab".to_string()]);
-    clear_home(&home);
+    let home = made("own");
+    let empty = "{\"form\":1,\"name\":\"\",\"number\":0,\"state\":{\"program\":\"\",\"still\":\"\",\"ended\":\"\",\"left\":true,\"daemons\":[]}}\n";
+    assert!(texts::write_own(&own(&home).unwrap()) == empty);
+    let whole = "{\"form\":1,\"name\":\"attic-1\",\"number\":7,\"state\":{\"program\":\"builder 12\",\"still\":\"\",\"ended\":\"\",\"left\":false,\"daemons\":[{\"since\":2,\"began\":1}]}}\n";
+    fs::write(format!("{home}/own.json"), whole).unwrap();
+    assert!(texts::write_own(&own(&home).unwrap()) == whole);
+    fs::write(format!("{home}/own.json"), whole.strip_suffix("}\n").unwrap()).unwrap();
+    assert!(texts::write_own(&own(&home).unwrap()) == empty);
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn the_key_of_the_page() {
-    let home = fresh_home("the_key_of_the_page");
+    let home = made("page");
     assert!(page_key(&home) == Ok(String::new()));
-    assert!(make_page_key(&home) == Ok(()));
-    let first = page_key(&home).unwrap();
-    assert!(first.chars().count() == 43);
-    let symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
-    for letter in first.chars() {
-        assert!(symbols.contains(letter));
+    let mut made = Vec::new();
+    for _ in 0..2 {
+        assert!(make_page_key(&home) == Ok(()));
+        let one = page_key(&home).unwrap();
+        assert!(one.len() == 43);
+        assert!(base64::decode_url(&one).unwrap().len() == 32);
+        assert!(read(&home, "page-key") == Ok(Some(format!("{one}\n").into_bytes())));
+        assert!(make_page_key(&home) == Ok(()));
+        assert!(page_key(&home) == Ok(one.clone()));
+        made.push(one);
+        fs::remove_file(format!("{home}/page-key")).unwrap();
     }
-    let decoded = decode_url(&first).unwrap();
-    assert!(decoded.len() == 32);
-    assert!(encode_url(&decoded) == first);
-    let bytes = fs::read(format!("{home}/page-key")).unwrap();
-    assert!(bytes == format!("{first}\n").as_bytes());
+    assert!(made[0] != made[1]);
+    fs::write(format!("{home}/page-key"), " a \u{e9} key\n\n").unwrap();
     assert!(make_page_key(&home) == Ok(()));
-    assert!(page_key(&home) == Ok(first.clone()));
-    assert!(fs::read(format!("{home}/page-key")).unwrap() == format!("{first}\n").as_bytes());
-    fs::remove_file(format!("{home}/page-key")).unwrap();
-    assert!(make_page_key(&home) == Ok(()));
-    let second = page_key(&home).unwrap();
-    assert!(second.chars().count() == 43);
-    assert!(second != first);
-    let decoded_second = decode_url(&second).unwrap();
-    assert!(decoded_second.len() == 32);
-    assert!(encode_url(&decoded_second) == second);
-    assert!(fs::read(format!("{home}/page-key")).unwrap() == format!("{second}\n").as_bytes());
-    assert!(replace(&home, "page-key", b" a key\n\n") == Ok(()));
-    assert!(page_key(&home) == Ok("a key".to_string()));
-    assert!(make_page_key(&home) == Ok(()));
-    assert!(page_key(&home) == Ok("a key".to_string()));
-    assert!(fs::read(format!("{home}/page-key")).unwrap() == b" a key\n\n");
-    clear_home(&home);
+    assert!(page_key(&home) == Ok("a \u{e9} key".to_string()));
+    fs::remove_dir_all(&home).unwrap();
 }
 
-fn how_large_a_machine_is() {
-    assert!(megabytes("MemTotal:       16473916 kB\nMemFree:          123 kB\n") == 16087);
-    assert!(megabytes("MemFree: 5000 kB\nMemTotal: 2048 kB") == 2);
-    assert!(megabytes("") == 0);
-    assert!(megabytes("MemTotal: x kB") == 0);
-    assert!(megabytes("MemTotal:") == 0);
-    assert!(megabytes("total 5000") == 0);
-    assert!(megabytes("MemFree: MemTotal: 2048 kB\n") == 0);
-    assert!(megabytes(" MemTotal: 2048 kB\n") == 0);
-    let text = fs::read_to_string("/proc/meminfo").unwrap();
-    let (processors, memory) = size();
-    assert!(processors >= 1);
-    assert!(memory == megabytes(&text));
+/// What was said last.
+fn last() -> State {
+    let doing = Doing::At { work: "shop 1".to_string(), step: "asking".to_string(), title: "the attic".to_string() };
+    State {
+        program: "builder 1".to_string(),
+        still: "no room".to_string(),
+        ended: "shop 0: done".to_string(),
+        left: false,
+        daemons: vec![Daemon { doing, since: 20, began: 10 }],
+    }
+}
+
+/// What is said at this time: `PROGRAM / STILL / ENDED / DAEMON; DAEMON`.
+fn told(home: &str, ear: &mut Ear, wall: u64) -> String {
+    let it = said(home, ear, &last(), wall);
+    let doing = |it: &Doing| match it {
+        Doing::At { work, step, title } => format!("{work}, {title}: {step}"),
+        Doing::Free => "free".to_string(),
+    };
+    let daemons: Vec<String> = it.daemons.iter().map(doing).collect();
+    format!("{} / {} / {} / {}", it.program, it.still, it.ended, daemons.join("; "))
+}
+
+/// The file `now` of the home, as if it had been written at this time.
+fn write_now(home: &str, text: &str, written: SystemTime) {
+    fs::write(format!("{home}/now"), text).unwrap();
+    File::options().write(true).open(format!("{home}/now")).unwrap().set_modified(written).unwrap();
+}
+
+fn after(seconds: u64) -> SystemTime {
+    SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(seconds)).unwrap()
 }
 
 fn what_its_program_says() {
-    let home = fresh_home("what_its_program_says");
-    let state = last_state();
-    let missing = said(&home, &state, 1000);
-    assert!(now_text(&missing) == "|0|0||");
-    assert!(replace(&home, "now", b"{\"form\":1,\"program\":\"builder 12\",\"still\":\"y\",\"daemons\":[{\"ended\":\"shop 2: done\"}]}") == Ok(()));
-    set_written(&home, "now", 1000);
-    let fresh = said(&home, &state, 1000);
-    assert!(now_text(&fresh) == "builder 12|0|0|y|free|shop 2: done");
-    let future = said(&home, &state, 0);
-    assert!(now_text(&future) == "builder 12|0|0|y|free|shop 2: done");
-    clear_home(&home);
+    let home = made("now");
+    assert!(told(&home, &mut Ear::default(), 1000) == " /  /  / ");
+    let text = r#"{"form":1,"program":"builder 12","still":"the disk is full","ended":"shop 8: done","daemons":[{"work":"shop 9","step":"writing","title":"the door"},{}]}"#;
+    write_now(&home, text, after(1000));
+    assert!(told(&home, &mut Ear::default(), 1000) == "builder 12 / the disk is full / shop 8: done / shop 9, the door: writing; free");
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn a_program_that_is_silent() {
-    let home = fresh_home("a_program_that_is_silent");
-    let state = last_state();
-    assert!(replace(&home, "now", b"{\"form\":1,\"program\":\"builder 12\",\"still\":\"y\",\"daemons\":[{\"ended\":\"shop 2: done\"}]}") == Ok(()));
-    set_written(&home, "now", 1000);
-    let exact = said(&home, &state, 1180);
-    assert!(now_text(&exact) == "builder 12|0|0|y|free|shop 2: done");
-    let before = said(&home, &state, 0);
-    assert!(now_text(&before) == "builder 12|0|0|y|free|shop 2: done");
-    let late = said(&home, &state, 1181);
-    assert!(now_text(&late) == "builder 12|0|0|its program gives no answer|free|shop 2: done");
-    let old_time = SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(1)).unwrap();
-    set_written_time(&home, "now", old_time);
-    let unknown = said(&home, &state, 1000);
-    assert!(now_text(&unknown) == "builder 12|0|0|y|free|shop 2: done");
-    clear_home(&home);
+    let mut ear = Ear::default();
+    for wall in [5000, 5060, 5120, 5180] {
+        assert!(ear.hears(1000, wall));
+    }
+    assert!(!ear.hears(1000, 5181));
+    assert!(ear.hears(1001, 5182));
+    for wall in [8782, 12382, 12322, 15982] {
+        assert!(ear.hears(1001, wall));
+    }
+    assert!(!ear.hears(1001, 15983));
+    let home = made("silent");
+    let mut ear = Ear::default();
+    for (written, wall, still) in [
+        (after(1000), 5000, ""),
+        (after(1000), 5060, ""),
+        (after(1000), 5120, ""),
+        (after(1000), 5180, ""),
+        (after(1000), 5181, "its program gives no answer"),
+        (SystemTime::UNIX_EPOCH.checked_sub(Duration::from_secs(5)).unwrap(), 5182, ""),
+    ] {
+        write_now(&home, r#"{"form":1,"program":"builder 12","ended":"shop 8: done","daemons":[{}]}"#, written);
+        assert!(told(&home, &mut ear, wall) == format!("builder 12 / {still} / shop 8: done / free"));
+    }
+    fs::remove_dir_all(&home).unwrap();
 }
 
 fn a_file_that_cant_be_read() {
-    let home = fresh_home("a_file_that_cant_be_read");
-    let state = last_state();
-    assert!(replace(&home, "now", b"{\"form\":1,\"daemons\":[") == Ok(()));
-    let broken = said(&home, &state, 1000);
-    assert!(
-        now_text(&broken)
-            == "builder 1|0|0|the file of its program can't be read: byte 21: a value is missing|at|shop 1|building|the attic"
-    );
-    assert!(fs::remove_file(format!("{home}/now")).is_ok());
-    fs::create_dir(format!("{home}/now")).unwrap();
-    let folder = said(&home, &state, 1000);
-    assert!(
-        now_text(&folder)
-            == format!(
-                "builder 1|0|0|the file of its program can't be read: {home}/now: Is a directory (os error 21)|at|shop 1|building|the attic"
-            )
-    );
-    clear_home(&home);
+    let home = made("odd");
+    let now = format!("{home}/now");
+    let is = |why: &str| format!("builder 1 / the file of its program can't be read: {why} / shop 0: done / shop 1, the attic: asking");
+    let long = |more: usize| format!(r#"{{"form":1,"more":"{}"}}"#, "x".repeat(more));
+    write_now(&home, r#"{"form":1,"daemons":["#, after(1000));
+    assert!(told(&home, &mut Ear::default(), 1000) == is("byte 21: a value is missing"));
+    let not_plain = is(&format!("{now}: this isn't a plain file of at most a megabyte"));
+    write_now(&home, &long(999_980), after(1000));
+    assert!(fs::metadata(&now).unwrap().len() == 1_000_000);
+    assert!(told(&home, &mut Ear::default(), 1000) == " /  /  / ");
+    write_now(&home, &long(999_981), after(1000));
+    assert!(told(&home, &mut Ear::default(), 1000) == not_plain);
+    fs::remove_file(&now).unwrap();
+    // This is a plain file, but nobody can read it from its beginning, and root can't either.
+    symlink("/proc/self/mem", &now).unwrap();
+    assert!(told(&home, &mut Ear::default(), 1000) == is(&format!("{now}: Input/output error (os error 5)")));
+    fs::remove_file(&now).unwrap();
+    symlink("/dev/zero", &now).unwrap();
+    assert!(told(&home, &mut Ear::default(), 1000) == not_plain);
+    fs::remove_file(&now).unwrap();
+    symlink("now", &now).unwrap();
+    assert!(told(&home, &mut Ear::default(), 1000) == is(&format!("{now}: Too many levels of symbolic links (os error 40)")));
+    fs::remove_file(&now).unwrap();
+    fs::create_dir(&now).unwrap();
+    assert!(told(&home, &mut Ear::default(), 1000) == not_plain);
+    fs::remove_dir_all(&home).unwrap();
 }

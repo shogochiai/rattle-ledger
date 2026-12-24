@@ -4,35 +4,38 @@
 //! write about the work any more, however late a push of theirs comes.
 #![targets("x86_64-linux")]
 #![total]
-use board::Known;
 
 #[derive(Drop)]
 pub struct Claim {
     /// The machine that has the work.
     pub name: String,
-    /// When the claim was written. Each claim of a machine has a greater time than the ones before it, so no claim is there twice.
+    /// One greater with each write of the holder, so no claim is there twice.
+    pub number: u64,
+    /// When it was written. That is the last sign that the holder is at this work.
     pub at: u64,
 }
 
 /// What a claim means for one machine.
 #[derive(Copy, Clone, PartialEq)]
 pub enum Stands {
-    /// There is none, or there has been no sign of its holder for an hour by the common clock.
+    /// There is none, or its holder has given no sign for an hour, or none that can be right.
     Free,
     Mine,
     Theirs,
 }
 
-pub fn stands(claim: Option<&Claim>, me: &str, known: &Known, clock: u64) -> Stands
-    ensures { result ≡ specs.stands (specs.seen claim) me.now (specs.entries known.now) clock }
+/// `sure` is the time of a push of this home that the board took at least 90 seconds ago. So while the board takes nothing, nobody loses
+/// what it has. `now` is what the board's clock showed at the look that found the claim. One that is of a time more than a minute after
+/// that is no sign of anybody. So no claim that nobody writes anew holds a work for longer than an hour and a minute, whatever it says.
+pub fn stands(claim: Option<&Claim>, me: &str, sure: u64, now: u64) -> Stands
+    ensures { result ≡ specs.stands (specs.seen claim) me.now sure now }
 {
     let Some(claim) = claim else { return Stands::Free };
     if claim.name == me {
-        return Stands::Mine;
+        Stands::Mine
+    } else if sure.saturating_sub(claim.at) > 3600 || claim.at.saturating_sub(now) > 60 {
+        Stands::Free
+    } else {
+        Stands::Theirs
     }
-    let sign = match known.get(&claim.name) {
-        Some(it) => it.at.max(claim.at),
-        None => claim.at,
-    };
-    if clock.saturating_sub(sign) > 3600 { Stands::Free } else { Stands::Theirs }
 }

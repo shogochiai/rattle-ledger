@@ -1,6 +1,5 @@
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
-use board::{Known, Packet, take_in};
 use claim::{Claim, Stands, stands};
 
 fn main() {
@@ -8,37 +7,38 @@ fn main() {
     the_own_claim_is_mine();
     a_living_holder_keeps_its_claim();
     a_silent_holder_lets_go();
-}
-
-fn known(at: u64) -> Known {
-    let mut known = Known::new();
-    take_in(&mut known, Packet { name: "b".to_string(), at, sure: 0, left: false, line: String::new() });
-    known
+    a_claim_of_a_time_that_is_to_come_holds_nothing();
 }
 
 fn of(name: &str, at: u64) -> Claim {
-    Claim { name: name.to_string(), at }
+    Claim { name: name.to_string(), number: 1, at }
 }
 
 fn a_work_without_a_claim_is_free() {
-    assert!(stands(None, "a", &known(1000), 1000) == Stands::Free);
+    assert!(stands(None, "a", 1000, 1090) == Stands::Free);
 }
 
 fn the_own_claim_is_mine() {
     let own = of("a", 1000);
-    let told = [stands(Some(&own), "a", &known(1000), 1000), stands(Some(&own), "a", &known(1000), 9000)].to_vec();
-    assert!(told == vec![Stands::Mine, Stands::Mine]);
+    let told = [stands(Some(&own), "a", 910, 1000), stands(Some(&own), "a", 9000, 9090), stands(Some(&own), "a", 0, 100)].to_vec();
+    assert!(told == vec![Stands::Mine, Stands::Mine, Stands::Mine]);
     assert!(told[1].clone() == Stands::Mine);
 }
 
 fn a_living_holder_keeps_its_claim() {
-    assert!(stands(Some(&of("b", 1000)), "a", &known(5000), 8600) == Stands::Theirs);
-    assert!(stands(Some(&of("b", 5000)), "a", &known(1000), 8600) == Stands::Theirs);
-    assert!(stands(Some(&of("c", 5000)), "a", &known(1000), 8600) == Stands::Theirs);
+    assert!(stands(Some(&of("b", 1000)), "a", 0, 1000) == Stands::Theirs);
+    assert!(stands(Some(&of("b", 1000)), "a", 1000, 1090) == Stands::Theirs);
+    assert!(stands(Some(&of("b", 1000)), "a", 4600, 4690) == Stands::Theirs);
 }
 
 fn a_silent_holder_lets_go() {
-    assert!(stands(Some(&of("b", 1000)), "a", &known(5000), 8601) == Stands::Free);
-    assert!(stands(Some(&of("b", 5000)), "a", &known(1000), 8601) == Stands::Free);
-    assert!(stands(Some(&of("c", 5000)), "a", &known(1000), 8601) == Stands::Free);
+    assert!(stands(Some(&of("b", 1000)), "a", 4601, 4691) == Stands::Free);
+    assert!(stands(Some(&of("b", 1000)), "a", 90000, 90090) == Stands::Free);
+}
+
+fn a_claim_of_a_time_that_is_to_come_holds_nothing() {
+    assert!(stands(Some(&of("b", 1060)), "a", 910, 1000) == Stands::Theirs);
+    assert!(stands(Some(&of("b", 1061)), "a", 910, 1000) == Stands::Free);
+    let of_the_year_2200 = of("b", 7_258_118_400);
+    assert!(stands(Some(&of_the_year_2200), "a", 1_797_999_910, 1_798_000_000) == Stands::Free);
 }

@@ -1,108 +1,84 @@
-//! The packet that a machine tells the others on the board, as two lines of text.
-//! Nothing here reads a file, a clock or the board.
+//! The packet: what a machine tells the others, and who says it.
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 use board::Packet;
 use machine::Log;
-use mldsa::Private;
-use shake::shake256;
+use mldsa::{Private, Public};
 
-fn push_hex(out: &mut String, byte: u8) {
-    let digits = b"0123456789abcdef";
-    let high = digits.get((byte >> 4) as usize).copied().unwrap_or(b'0') as char;
-    let low = digits.get((byte & 15) as usize).copied().unwrap_or(b'0') as char;
-    out.push(high);
-    out.push(low);
+fn context() -> &'static [u8] {
+    b"rattle-ledger 1"
 }
 
-fn tag(public: &[u8]) -> String {
-    let mut bytes = [0u8; 8];
-    shake256(&[public]).fill(&mut bytes);
-    let [a, b, c, d, e, f, g, h] = bytes;
-    let mut out = String::new();
-    push_hex(&mut out, a);
-    push_hex(&mut out, b);
-    push_hex(&mut out, c);
-    push_hex(&mut out, d);
-    push_hex(&mut out, e);
-    push_hex(&mut out, f);
-    push_hex(&mut out, g);
-    push_hex(&mut out, h);
-    out
+/// The first 16 hexadecimal digits of SHAKE256 of a public key.
+fn digest(public: &[u8]) -> String {
+    let bytes = shake::shake256(&[public]).take(8);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
-fn label_char(character: char) -> char {
-    let table = b"------------------------------------------------0123456789-------abcdefghijklmnopqrstuvwxyz------abcdefghijklmnopqrstuvwxyz-----";
-    table.get(character as usize).copied().unwrap_or(b'-') as char
+fn letter(it: char) -> char {
+    let small = it.to_ascii_lowercase();
+    if small.is_ascii_lowercase() || small.is_ascii_digit() {
+        small
+    } else {
+        '-'
+    }
 }
 
-/// The name of the machine that is called `word` and has this public key.
+/// The name of the machine that has this public key and is called so.
 pub fn name_of(word: &str, public: &[u8]) -> String {
-    let label: String = word.chars().take(15).map(label_char).collect();
-    let trimmed = label.trim_matches('-');
-    let base = if trimmed.is_empty() { "machine" } else { trimmed };
-    format!("{}-{}", base, tag(public))
+    let kept: String = word.chars().take(15).map(letter).collect();
+    let label = match kept.trim_matches('-') {
+        "" => "machine",
+        label => label,
+    };
+    format!("{label}-{}", digest(public))
 }
 
-/// Whether `name` was made of this public key.
+/// Whether this name was made of this public key.
 pub fn is_name_of(name: &str, public: &[u8]) -> bool {
-    name.ends_with(&format!("-{}", tag(public)))
+    match name.rsplit_once('-') {
+        Some((_, end)) => end == digest(public),
+        None => false,
+    }
 }
 
 /// The first line of a packet, without its newline.
-pub fn line(name: &str, at: u64, sure: u64, public: &[u8], log: &Log) -> String {
-    let left = if log.state().left { "true" } else { "false" };
-    let key = base64::encode(public);
-    format!(
-        "{{\"form\":1,\"name\":{},\"at\":{},\"sure\":{},\"left\":{},\"key\":{},{}",
-        texts::quoted(name),
-        at,
-        sure,
-        left,
-        texts::quoted(&key),
-        texts::log_text(log)
-    )
+pub fn line(name: &str, number: u64, at: u64, public: &[u8], log: &Log) -> String {
+    let head = format!("\"form\":1,\"name\":{},\"number\":{number},\"at\":{at},\"left\":{}", texts::quoted(name), log.state.left);
+    format!("{{{head},\"key\":\"{}\",{}", base64::encode(public), texts::log_text(log))
 }
 
-/// The packet with this first line.
+/// Both lines of a packet with this first line.
 pub fn write(line: &str, key: &Private, random: &[u8; 32]) -> String {
-    let signature = key.sign(b"rattle-ledger 1", line.as_bytes(), random).unwrap_or(Vec::new());
+    let signature = key.sign(context(), line.as_bytes(), random).unwrap_or_default();
     format!("{line}\n{}\n", base64::encode(&signature))
 }
 
-fn two_lines(text: &str) -> Result<(&str, &str), String> {
-    let Some((first, rest)) = text.split_once('\n') else {
-        return Err("this isn't two lines".to_string());
-    };
-    let Some(second) = rest.strip_suffix('\n') else {
-        return Err("this isn't two lines".to_string());
-    };
-    if second.contains('\n') {
-        return Err("this isn't two lines".to_string());
-    }
-    Ok((first, second))
+fn is_signed(line: &str, public: &[u8], signature: &str) -> bool {
+    let signature = base64::decode(signature).unwrap_or_default();
+    Public::read(public).is_some_and(|it| it.verify(context(), line.as_bytes(), &signature))
 }
 
-/// The packet that lies at this place of the board, if it counts there.
+/// The packet that lies at this place, if it counts there.
 pub fn read(place: &str, text: &str) -> Result<Packet, String> {
-    let (first, second) = two_lines(text)?;
-    let it = json::read(first)?;
-    let name = texts::text(&it, "name")?;
-    let key_text = texts::text(&it, "key")?;
-    let key_bytes = base64::decode(&key_text).unwrap_or(Vec::new());
-    if name != place || !is_name_of(place, &key_bytes) {
+    let lines: Vec<&str> = text.split('\n').collect();
+    let [line, signature, ""] = lines.as_slice() else {
+        return Err("this isn't two lines".to_string());
+    };
+    let it = json::read(line)?;
+    let public = base64::decode(&texts::text(&it, "key")?).unwrap_or_default();
+    if texts::text(&it, "name")? != place || !is_name_of(place, &public) {
         return Err("this name isn't that of the key".to_string());
     }
-    let signature = base64::decode(second).unwrap_or(Vec::new());
-    let Some(public) = mldsa::Public::read(&key_bytes) else {
-        return Err("the signature doesn't hold".to_string());
-    };
-    if !public.verify(b"rattle-ledger 1", first.as_bytes(), &signature) {
+    if !is_signed(line, &public, signature) {
         return Err("the signature doesn't hold".to_string());
     }
-    let at = texts::whole(&it, "at")?;
-    let sure = texts::whole(&it, "sure")?;
-    let left = texts::flag(&it, "left")?;
-    Ok(Packet { name: place.to_string(), at, sure, left, line: first.to_string() })
+    Ok(Packet {
+        name: place.to_string(),
+        number: texts::whole(&it, "number")?,
+        at: texts::whole(&it, "at")?,
+        left: texts::flag(&it, "left")?,
+        line: line.to_string(),
+    })
 }

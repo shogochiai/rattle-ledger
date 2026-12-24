@@ -1,0 +1,721 @@
+//! ML-DSA-87 signatures of FIPS 204: keys from a seed, signing, and checking.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::array::from_fn;
+
+type Poly = [u32; 256];
+type Matrix = [[Poly; 7]; 8];
+
+fn q() -> u32 {
+    8380417
+}
+
+fn zero_poly() -> Poly {
+    [0u32; 256]
+}
+
+fn add_mod(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b) % 8380417
+}
+
+fn sub_mod(a: u32, b: u32) -> u32 {
+    a.wrapping_add(q()).wrapping_sub(b) % 8380417
+}
+
+fn mul_mod(a: u32, b: u32) -> u32 {
+    ((a as u64).wrapping_mul(b as u64) % 8380417u64) as u32
+}
+
+fn size(value: u32) -> u32 {
+    value.min(q().wrapping_sub(value))
+}
+
+fn high(r: u32) -> u32 {
+    (r.wrapping_add(261887) / 523776) % 16
+}
+
+fn low(r: u32) -> u32 {
+    sub_mod(r, high(r).wrapping_mul(523776) % 8380417)
+}
+
+fn bytes_of<const N: usize>(source: &[u8], start: usize) -> [u8; N] {
+    from_fn(|index| source.get(start.saturating_add(index)).copied().unwrap_or(0))
+}
+
+fn part<'a>(bytes: &'a [u8], start: usize, length: usize) -> &'a [u8] {
+    bytes.get(start..start.saturating_add(length)).unwrap_or(&[])
+}
+
+fn zeta_values() -> [u32; 256] {
+    [
+        1, 4808194, 3765607, 3761513, 5178923, 5496691, 5234739, 5178987,
+        7778734, 3542485, 2682288, 2129892, 3764867, 7375178, 557458, 7159240,
+        5010068, 4317364, 2663378, 6705802, 4855975, 7946292, 676590, 7044481,
+        5152541, 1714295, 2453983, 1460718, 7737789, 4795319, 2815639, 2283733,
+        3602218, 3182878, 2740543, 4793971, 5269599, 2101410, 3704823, 1159875,
+        394148, 928749, 1095468, 4874037, 2071829, 4361428, 3241972, 2156050,
+        3415069, 1759347, 7562881, 4805951, 3756790, 6444618, 6663429, 4430364,
+        5483103, 3192354, 556856, 3870317, 2917338, 1853806, 3345963, 1858416,
+        3073009, 1277625, 5744944, 3852015, 4183372, 5157610, 5258977, 8106357,
+        2508980, 2028118, 1937570, 4564692, 2811291, 5396636, 7270901, 4158088,
+        1528066, 482649, 1148858, 5418153, 7814814, 169688, 2462444, 5046034,
+        4213992, 4892034, 1987814, 5183169, 1736313, 235407, 5130263, 3258457,
+        5801164, 1787943, 5989328, 6125690, 3482206, 4197502, 7080401, 6018354,
+        7062739, 2461387, 3035980, 621164, 3901472, 7153756, 2925816, 3374250,
+        1356448, 5604662, 2683270, 5601629, 4912752, 2312838, 7727142, 7921254,
+        348812, 8052569, 1011223, 6026202, 4561790, 6458164, 6143691, 1744507,
+        1753, 6444997, 5720892, 6924527, 2660408, 6600190, 8321269, 2772600,
+        1182243, 87208, 636927, 4415111, 4423672, 6084020, 5095502, 4663471,
+        8352605, 822541, 1009365, 5926272, 6400920, 1596822, 4423473, 4620952,
+        6695264, 4969849, 2678278, 4611469, 4829411, 635956, 8129971, 5925040,
+        4234153, 6607829, 2192938, 6653329, 2387513, 4768667, 8111961, 5199961,
+        3747250, 2296099, 1239911, 4541938, 3195676, 2642980, 1254190, 8368000,
+        2998219, 141835, 8291116, 2513018, 7025525, 613238, 7070156, 6161950,
+        7921677, 6458423, 4040196, 4908348, 2039144, 6500539, 7561656, 6201452,
+        6757063, 2105286, 6006015, 6346610, 586241, 7200804, 527981, 5637006,
+        6903432, 1994046, 2491325, 6987258, 507927, 7192532, 7655613, 6545891,
+        5346675, 8041997, 2647994, 3009748, 5767564, 4148469, 749577, 4357667,
+        3980599, 2569011, 6764887, 1723229, 1665318, 2028038, 1163598, 5011144,
+        3994671, 8368538, 7009900, 3020393, 3363542, 214880, 545376, 7609976,
+        3105558, 7277073, 508145, 7826699, 860144, 3430436, 140244, 6866265,
+        6195333, 3123762, 2358373, 6187330, 5365997, 6663603, 2926054, 7987710,
+        8077412, 3531229, 4405932, 4606686, 1900052, 7598542, 1054478, 7648983,
+    ]
+}
+
+fn ntt(w: &mut Poly) {
+    let zeta = zeta_values();
+    let mut m: usize = 0;
+    [128usize, 64, 32, 16, 8, 4, 2, 1].iter().for_each(|&n| {
+        let width = n.saturating_mul(2);
+        w.chunks_exact_mut(width).for_each(|block| {
+            let (left, right) = block.split_at_mut(n);
+            m = m.saturating_add(1);
+            let z = zeta.get(m).copied().unwrap_or(0);
+            left.iter_mut().zip(right.iter_mut()).for_each(|(x, y)| {
+                let t = mul_mod(z, *y);
+                let old_x = *x;
+                *y = sub_mod(old_x, t);
+                *x = add_mod(old_x, t);
+            });
+        });
+    });
+}
+
+fn back(w: &mut Poly) {
+    let zeta = zeta_values();
+    let mut m: usize = 256;
+    [1usize, 2, 4, 8, 16, 32, 64, 128].iter().for_each(|&n| {
+        let width = n.saturating_mul(2);
+        w.chunks_exact_mut(width).for_each(|block| {
+            let (left, right) = block.split_at_mut(n);
+            m = m.saturating_sub(1);
+            let z = zeta.get(m).copied().unwrap_or(0);
+            let minus_z = sub_mod(0, z);
+            left.iter_mut().zip(right.iter_mut()).for_each(|(x, y)| {
+                let old_x = *x;
+                let old_y = *y;
+                *x = add_mod(old_x, old_y);
+                *y = mul_mod(minus_z, sub_mod(old_x, old_y));
+            });
+        });
+    });
+    w.iter_mut().for_each(|value| {
+        *value = mul_mod(*value, 8347681);
+    });
+}
+
+fn pack(values: &[u32], bits: u32) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut accumulator: u64 = 0;
+    let mut held: u32 = 0;
+    values.iter().for_each(|&value| {
+        accumulator |= (value as u64).wrapping_shl(held);
+        held = held.saturating_add(bits);
+        loop {
+            if held < 8 {
+                break;
+            }
+            out.push((accumulator & 255) as u8);
+            accumulator = accumulator.wrapping_shr(8);
+            held = held.saturating_sub(8);
+        }
+    });
+    out
+}
+
+fn unpack(bytes: &[u8], bits: u32) -> Poly {
+    let mut values = zero_poly();
+    let mut accumulator: u64 = 0;
+    let mut held: u32 = 0;
+    let mut next_byte: usize = 0;
+    let mask = (1u64.wrapping_shl(bits)).saturating_sub(1);
+    values.iter_mut().for_each(|slot| {
+        loop {
+            let byte = bytes.get(next_byte).copied().unwrap_or(0) as u64;
+            next_byte = next_byte.saturating_add(1);
+            accumulator |= byte.wrapping_shl(held);
+            held = held.saturating_add(8);
+            if held >= bits {
+                break;
+            }
+        }
+        *slot = (accumulator & mask) as u32;
+        accumulator = accumulator.wrapping_shr(bits);
+        held = held.saturating_sub(bits);
+    });
+    values
+}
+
+fn next_matrix_value(stream: &mut shake::Stream, buffer: &mut Vec<u8>, at: &mut usize) -> u32 {
+    if *at == buffer.len() {
+        *buffer = stream.take(300);
+        *at = 0;
+    }
+    let b0 = buffer.get(*at).copied().unwrap_or(0) as u32;
+    let b1 = buffer.get(at.saturating_add(1)).copied().unwrap_or(0) as u32;
+    let b2 = buffer.get(at.saturating_add(2)).copied().unwrap_or(0) as u32;
+    *at = at.saturating_add(3);
+    let value = b0
+        .wrapping_add(b1.wrapping_mul(256))
+        .wrapping_add((b2 % 128).wrapping_mul(65536));
+    if value < q() {
+        return value;
+    }
+    next_matrix_value(stream, buffer, at)
+}
+
+fn matrix_row(rho: &[u8], row: usize) -> [Poly; 7] {
+    from_fn(|column| {
+        let s = column as u8;
+        let r = row as u8;
+        let parts: [&[u8]; 3] = [rho, &[s], &[r]];
+        let mut stream = shake::shake128(&parts);
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut at: usize = 0;
+        from_fn(|_| next_matrix_value(&mut stream, &mut buffer, &mut at))
+    })
+}
+
+fn matrix(rho: &[u8]) -> Matrix {
+    from_fn(|row| matrix_row(rho, row))
+}
+
+fn next_small_value(
+    stream: &mut shake::Stream,
+    buffer: &mut Vec<u8>,
+    at: &mut usize,
+    pending: &mut u32,
+    has_pending: &mut bool,
+) -> u32 {
+    if *has_pending {
+        *has_pending = false;
+        return *pending;
+    }
+    if *at == buffer.len() {
+        *buffer = stream.take(64);
+        *at = 0;
+    }
+    let byte = buffer.get(*at).copied().unwrap_or(0);
+    *at = at.saturating_add(1);
+    let lower = (byte % 16) as u32;
+    let upper = (byte / 16) as u32;
+    if lower < 15 {
+        if upper < 15 {
+            *pending = sub_mod(2, upper % 5);
+            *has_pending = true;
+        }
+        return sub_mod(2, lower % 5);
+    }
+    if upper < 15 {
+        return sub_mod(2, upper % 5);
+    }
+    next_small_value(stream, buffer, at, pending, has_pending)
+}
+
+fn small(rho2: &[u8], index: u8) -> Poly {
+    let parts: [&[u8]; 2] = [rho2, &[index, 0u8]];
+    let mut stream = shake::shake256(&parts);
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    let mut pending: u32 = 0;
+    let mut has_pending = false;
+    from_fn(|_| next_small_value(&mut stream, &mut buffer, &mut at, &mut pending, &mut has_pending))
+}
+
+fn ball(c: &[u8; 64]) -> Poly {
+    let parts: [&[u8]; 1] = [c.as_slice()];
+    let mut stream = shake::shake256(&parts);
+    let header = stream.take(8);
+    let mut signs: u64 = 0;
+    header.iter().enumerate().for_each(|(index, &byte)| {
+        signs |= (byte as u64).wrapping_shl((index as u32).wrapping_mul(8));
+    });
+    let mut buffer: Vec<u8> = Vec::new();
+    let mut at: usize = 0;
+    let mut poly = zero_poly();
+    (196usize..=255usize).for_each(|i| {
+        let j = loop {
+            if at == buffer.len() {
+                buffer = stream.take(64);
+                at = 0;
+            }
+            let candidate = buffer.get(at).copied().unwrap_or(0) as usize;
+            at = at.saturating_add(1);
+            if candidate <= i {
+                break candidate;
+            }
+        };
+        let value = poly.get(j).copied().unwrap_or(0);
+        poly.get_mut(i).map(|slot| *slot = value);
+        let sign = if (signs.wrapping_shr(i.saturating_sub(196) as u32) & 1) == 1 {
+            q().wrapping_sub(1)
+        } else {
+            1
+        };
+        poly.get_mut(j).map(|slot| *slot = sign);
+    });
+    poly
+}
+
+fn mask(rho3: &[u8], index: usize) -> Poly {
+    let low_byte = (index % 256) as u8;
+    let high_byte = (index / 256) as u8;
+    let parts: [&[u8]; 2] = [rho3, &[low_byte, high_byte]];
+    let bytes = shake::shake256(&parts).take(640);
+    let values = unpack(bytes.as_slice(), 20);
+    from_fn(|position| sub_mod(524288, values.get(position).copied().unwrap_or(0)))
+}
+
+fn matrix_vector(a: &Matrix, v: &[Poly]) -> [Poly; 8] {
+    let mut out: [Poly; 8] = from_fn(|_| zero_poly());
+    out.iter_mut().zip(a.iter()).for_each(|(row, a_row)| {
+        a_row.iter().zip(v.iter()).for_each(|(a_poly, v_poly)| {
+            row.iter_mut()
+                .zip(a_poly.iter())
+                .zip(v_poly.iter())
+                .for_each(|((sum, &av), &vv)| {
+                    *sum = add_mod(*sum, mul_mod(av, vv));
+                });
+        });
+    });
+    out
+}
+
+fn message_hash(tr: &[u8; 64], context: &[u8], message: &[u8]) -> Vec<u8> {
+    let marker = [0u8, context.len() as u8];
+    let parts: [&[u8]; 4] = [tr.as_slice(), marker.as_slice(), context, message];
+    shake::shake256(&parts).take(64)
+}
+
+/// A public key: the encoded key, its matrix, the transformed t1, and tr.
+pub struct Public {
+    bytes: Vec<u8>,
+    matrix: Matrix,
+    t1hat: [Poly; 8],
+    tr: [u8; 64],
+}
+
+/// A private key: the seed's K, the transformed s1, s2 and t0, and its public key.
+pub struct Private {
+    k: [u8; 32],
+    s1hat: [Poly; 7],
+    s2hat: [Poly; 8],
+    t0hat: [Poly; 8],
+    public: Public,
+}
+
+/// A signature in the form of section 6: c, z, and the expanded hints.
+pub struct Signature {
+    c: [u8; 64],
+    z: [Poly; 7],
+    hint: [[bool; 256]; 8],
+}
+
+impl Private {
+    /// Makes a private key from a 32-byte seed, with its public key.
+    pub fn new(seed: &[u8; 32]) -> Private {
+        let first_parts: [&[u8]; 2] = [seed.as_slice(), &[8u8, 7u8]];
+        let expanded = shake::shake256(&first_parts).take(128);
+        let rho: [u8; 32] = bytes_of(&expanded, 0);
+        let rho2: [u8; 64] = bytes_of(&expanded, 32);
+        let k: [u8; 32] = bytes_of(&expanded, 96);
+        let a = matrix(rho.as_slice());
+        let s1: [Poly; 7] = from_fn(|index| small(rho2.as_slice(), index as u8));
+        let s2: [Poly; 8] =
+            from_fn(|index| small(rho2.as_slice(), index.saturating_add(7) as u8));
+        let mut s1hat: [Poly; 7] = from_fn(|_| zero_poly());
+        s1hat.iter_mut().zip(s1.iter()).for_each(|(dest, source)| {
+            *dest = *source;
+            ntt(dest);
+        });
+        let mut s2hat: [Poly; 8] = from_fn(|_| zero_poly());
+        s2hat.iter_mut().zip(s2.iter()).for_each(|(dest, source)| {
+            *dest = *source;
+            ntt(dest);
+        });
+        let mut t = matrix_vector(&a, &s1hat);
+        t.iter_mut().zip(s2.iter()).for_each(|(row, s2row)| {
+            back(row);
+            row.iter_mut().zip(s2row.iter()).for_each(|(value, &small_value)| {
+                *value = add_mod(*value, small_value);
+            });
+        });
+        let mut t1: [Poly; 8] = from_fn(|_| zero_poly());
+        let mut t0: [Poly; 8] = from_fn(|_| zero_poly());
+        t.iter()
+            .zip(t1.iter_mut())
+            .zip(t0.iter_mut())
+            .for_each(|((trow, t1row), t0row)| {
+                trow.iter()
+                    .zip(t1row.iter_mut())
+                    .zip(t0row.iter_mut())
+                    .for_each(|((value, out1), out0)| {
+                        let tv = *value;
+                        let t1v = tv.wrapping_add(4095) / 8192;
+                        *out1 = t1v;
+                        *out0 = sub_mod(tv, mul_mod(t1v, 8192));
+                    });
+            });
+        let mut t0hat: [Poly; 8] = from_fn(|_| zero_poly());
+        t0hat.iter_mut().zip(t0.iter()).for_each(|(dest, source)| {
+            *dest = *source;
+            ntt(dest);
+        });
+        let mut t1hat: [Poly; 8] = from_fn(|_| zero_poly());
+        t1hat.iter_mut().zip(t1.iter()).for_each(|(dest, source)| {
+            dest.iter_mut().zip(source.iter()).for_each(|(slot, &value)| {
+                *slot = mul_mod(value, 8192);
+            });
+            ntt(dest);
+        });
+        let mut public_bytes: Vec<u8> = Vec::new();
+        public_bytes.extend_from_bytes(rho.as_slice());
+        let mut flat: Vec<u32> = Vec::new();
+        t1.iter().for_each(|row| {
+            row.iter().for_each(|&value| {
+                flat.push(value);
+            });
+        });
+        let packed = pack(flat.as_slice(), 10);
+        public_bytes.extend_from_bytes(packed.as_slice());
+        let tr_parts: [&[u8]; 1] = [public_bytes.as_slice()];
+        let tr_bytes = shake::shake256(&tr_parts).take(64);
+        let tr: [u8; 64] = bytes_of(&tr_bytes, 0);
+        let public = Public { bytes: public_bytes, matrix: a, t1hat, tr };
+        Private { k, s1hat, s2hat, t0hat, public }
+    }
+
+    /// Gives this private key's public key.
+    pub fn public(&self) -> &Public {
+        &self.public
+    }
+
+    /// Signs `message` for `context` with 32 fresh random bytes, or none.
+    pub fn sign(&self, context: &[u8], message: &[u8], random: &[u8; 32]) -> Option<Vec<u8>> {
+        if context.len() > 255 {
+            return None;
+        }
+        let mu = message_hash(&self.public.tr, context, message);
+        let rho3_parts: [&[u8]; 3] = [self.k.as_slice(), random.as_slice(), mu.as_slice()];
+        let rho3 = shake::shake256(&rho3_parts).take(64);
+        let mut n: usize = 0;
+        loop {
+            let y: [Poly; 7] = from_fn(|column| mask(rho3.as_slice(), n.saturating_add(column)));
+            let mut yhat: [Poly; 7] = from_fn(|_| zero_poly());
+            yhat.iter_mut().zip(y.iter()).for_each(|(dest, source)| {
+                *dest = *source;
+                ntt(dest);
+            });
+            let mut w = matrix_vector(&self.public.matrix, &yhat);
+            w.iter_mut().for_each(|row| {
+                back(row);
+            });
+            let mut high_values: Vec<u32> = Vec::new();
+            w.iter().for_each(|row| {
+                row.iter().for_each(|&value| {
+                    high_values.push(high(value));
+                });
+            });
+            let packed_high = pack(high_values.as_slice(), 4);
+            let c_parts: [&[u8]; 2] = [mu.as_slice(), packed_high.as_slice()];
+            let c_bytes = shake::shake256(&c_parts).take(64);
+            let c: [u8; 64] = bytes_of(&c_bytes, 0);
+            let mut e = ball(&c);
+            ntt(&mut e);
+            let mut z: [Poly; 7] = from_fn(|_| zero_poly());
+            z.iter_mut()
+                .zip(y.iter())
+                .zip(self.s1hat.iter())
+                .for_each(|((dest, yrow), s1row)| {
+                    dest.iter_mut()
+                        .zip(e.iter())
+                        .zip(s1row.iter())
+                        .for_each(|((slot, &ev), &sv)| {
+                            *slot = mul_mod(ev, sv);
+                        });
+                    back(dest);
+                    dest.iter_mut().zip(yrow.iter()).for_each(|(slot, &yv)| {
+                        *slot = add_mod(*slot, yv);
+                    });
+                });
+            let mut z_bad = false;
+            z.iter().for_each(|row| {
+                row.iter().for_each(|&value| {
+                    if size(value) >= 524168 {
+                        z_bad = true;
+                    }
+                });
+            });
+            if z_bad {
+                n = n.saturating_add(7);
+                continue;
+            }
+            let mut r: [Poly; 8] = from_fn(|_| zero_poly());
+            r.iter_mut()
+                .zip(w.iter())
+                .zip(self.s2hat.iter())
+                .for_each(|((dest, wrow), s2row)| {
+                    dest.iter_mut()
+                        .zip(e.iter())
+                        .zip(s2row.iter())
+                        .for_each(|((slot, &ev), &sv)| {
+                            *slot = mul_mod(ev, sv);
+                        });
+                    back(dest);
+                    dest.iter_mut().zip(wrow.iter()).for_each(|(slot, &wv)| {
+                        *slot = sub_mod(wv, *slot);
+                    });
+                });
+            let mut r_bad = false;
+            r.iter().for_each(|row| {
+                row.iter().for_each(|&value| {
+                    if size(low(value)) >= 261768 {
+                        r_bad = true;
+                    }
+                });
+            });
+            if r_bad {
+                n = n.saturating_add(7);
+                continue;
+            }
+            let mut hint: [[bool; 256]; 8] = from_fn(|_| [false; 256]);
+            let mut hint_count: usize = 0;
+            hint.iter_mut()
+                .zip(r.iter())
+                .zip(self.t0hat.iter())
+                .for_each(|((hrow, rrow), t0row)| {
+                    let mut change = zero_poly();
+                    change
+                        .iter_mut()
+                        .zip(e.iter())
+                        .zip(t0row.iter())
+                        .for_each(|((slot, &ev), &tv)| {
+                            *slot = mul_mod(ev, tv);
+                        });
+                    back(&mut change);
+                    hrow.iter_mut()
+                        .zip(rrow.iter())
+                        .zip(change.iter())
+                        .for_each(|((flag, &rv), &tv)| {
+                            let changed = high(rv) != high(add_mod(rv, tv));
+                            *flag = changed;
+                            if changed {
+                                hint_count = hint_count.saturating_add(1);
+                            }
+                        });
+                });
+            // The standard has a fourth reason to try again, that a number of
+            // back(e * ntt(t0)) is too large. In this set it cannot occur:
+            // 60 * 4096 = 245760 is less than 261888.
+            if hint_count > 75 {
+                n = n.saturating_add(7);
+                continue;
+            }
+            return Some(encode_signature(&c, &z, &hint));
+        }
+    }
+}
+
+impl Public {
+    /// Reads a 2592-byte public key, or nothing if the slice is not that long.
+    pub fn read(bytes: &[u8]) -> Option<Public> {
+        if bytes.len() != 2592 {
+            return None;
+        }
+        let rho: [u8; 32] = bytes_of(bytes, 0);
+        let a = matrix(rho.as_slice());
+        let mut t1hat: [Poly; 8] = from_fn(|_| zero_poly());
+        t1hat.iter_mut().enumerate().for_each(|(row_index, dest)| {
+            let start = 32usize.saturating_add(row_index.saturating_mul(320));
+            let piece = part(bytes, start, 320);
+            let values = unpack(piece, 10);
+            dest.iter_mut().zip(values.iter()).for_each(|(slot, &value)| {
+                *slot = mul_mod(value, 8192);
+            });
+            ntt(dest);
+        });
+        let tr_parts: [&[u8]; 1] = [bytes];
+        let tr_bytes = shake::shake256(&tr_parts).take(64);
+        let tr: [u8; 64] = bytes_of(&tr_bytes, 0);
+        let mut stored: Vec<u8> = Vec::new();
+        stored.extend_from_bytes(bytes);
+        Some(Public { bytes: stored, matrix: a, t1hat, tr })
+    }
+
+    /// Gives this public key's 2592 bytes.
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.as_slice()
+    }
+
+    /// Says whether `signature` is a signature of `message` for `context` under this key.
+    pub fn verify(&self, context: &[u8], message: &[u8], signature: &[u8]) -> bool {
+        if context.len() > 255 {
+            return false;
+        }
+        let Some(parsed) = Signature::read(signature) else {
+            return false;
+        };
+        let mu = message_hash(&self.tr, context, message);
+        let mut e = ball(&parsed.c);
+        ntt(&mut e);
+        let mut zhat: [Poly; 7] = from_fn(|_| zero_poly());
+        zhat.iter_mut().zip(parsed.z.iter()).for_each(|(dest, source)| {
+            *dest = *source;
+            ntt(dest);
+        });
+        let mut v = matrix_vector(&self.matrix, &zhat);
+        v.iter_mut().zip(self.t1hat.iter()).for_each(|(vrow, t1row)| {
+            vrow.iter_mut()
+                .zip(e.iter())
+                .zip(t1row.iter())
+                .for_each(|((slot, &ev), &tv)| {
+                    *slot = sub_mod(*slot, mul_mod(ev, tv));
+                });
+            back(vrow);
+        });
+        let mut w_values: Vec<u32> = Vec::new();
+        v.iter().zip(parsed.hint.iter()).for_each(|(vrow, hrow)| {
+            vrow.iter().zip(hrow.iter()).for_each(|(&vv, &has_hint)| {
+                let mut value = high(vv);
+                if has_hint {
+                    let lv = low(vv);
+                    let half = q().wrapping_sub(1) / 2;
+                    if lv.wrapping_sub(1) < half {
+                        value = value.wrapping_add(1) % 16;
+                    } else {
+                        value = value.wrapping_add(15) % 16;
+                    }
+                }
+                w_values.push(value);
+            });
+        });
+        let packed = pack(w_values.as_slice(), 4);
+        let c_parts: [&[u8]; 2] = [mu.as_slice(), packed.as_slice()];
+        let expected_bytes = shake::shake256(&c_parts).take(64);
+        let expected: [u8; 64] = bytes_of(&expected_bytes, 0);
+        expected == parsed.c
+    }
+}
+
+fn encode_signature(c: &[u8; 64], z: &[Poly; 7], hint: &[[bool; 256]; 8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_bytes(c.as_slice());
+    z.iter().for_each(|row| {
+        let mut values: Vec<u32> = Vec::new();
+        row.iter().for_each(|&value| {
+            values.push(sub_mod(524288, value));
+        });
+        let packed = pack(values.as_slice(), 20);
+        out.extend_from_bytes(packed.as_slice());
+    });
+    let mut positions: Vec<u8> = Vec::new();
+    let mut counts: Vec<u8> = Vec::new();
+    let mut cumulative: usize = 0;
+    hint.iter().for_each(|row| {
+        row.iter().enumerate().for_each(|(index, &set)| {
+            if set {
+                positions.push(index as u8);
+                cumulative = cumulative.saturating_add(1);
+            }
+        });
+        counts.push(cumulative as u8);
+    });
+    out.extend_from_bytes(positions.as_slice());
+    out.extend_with_copies(0u8, 75usize.saturating_sub(positions.len()));
+    out.extend_from_bytes(counts.as_slice());
+    out
+}
+
+impl Signature {
+    /// Reads a signature in the form of section 6, or nothing if it is not one.
+    pub fn read(bytes: &[u8]) -> Option<Signature> {
+        if bytes.len() != 4627 {
+            return None;
+        }
+        let c: [u8; 64] = bytes_of(bytes, 0);
+        let mut z: [Poly; 7] = from_fn(|_| zero_poly());
+        let mut bad_z = false;
+        z.iter_mut().enumerate().for_each(|(row_index, row)| {
+            let start = 64usize.saturating_add(row_index.saturating_mul(640));
+            let piece = part(bytes, start, 640);
+            let values = unpack(piece, 20);
+            row.iter_mut().zip(values.iter()).for_each(|(slot, &value)| {
+                let decoded = sub_mod(524288, value);
+                if size(decoded) >= 524168 {
+                    bad_z = true;
+                }
+                *slot = decoded;
+            });
+        });
+        if bad_z {
+            return None;
+        }
+        let hint_bytes = part(bytes, 4544, 75);
+        let count_bytes = part(bytes, 4619, 8);
+        let mut counts = [0usize; 8];
+        let mut previous = 0usize;
+        let mut bad_counts = false;
+        counts.iter_mut().zip(count_bytes.iter()).for_each(|(slot, &raw)| {
+            let count = raw as usize;
+            if count > 75 || count < previous {
+                bad_counts = true;
+            }
+            *slot = count;
+            previous = count;
+        });
+        if bad_counts {
+            return None;
+        }
+        let total = previous;
+        let mut bad_tail = false;
+        hint_bytes.iter().skip(total).for_each(|&byte| {
+            if byte != 0 {
+                bad_tail = true;
+            }
+        });
+        if bad_tail {
+            return None;
+        }
+        let mut hint: [[bool; 256]; 8] = from_fn(|_| [false; 256]);
+        let mut start = 0usize;
+        let mut bad_order = false;
+        hint.iter_mut().zip(counts.iter()).for_each(|(row, &end)| {
+            let places = hint_bytes.get(start..end).unwrap_or(&[]);
+            places.iter().zip(places.iter().skip(1)).for_each(|(before, after)| {
+                if *before >= *after {
+                    bad_order = true;
+                }
+            });
+            places.iter().for_each(|&place| {
+                row.get_mut(place as usize).map(|slot| *slot = true);
+            });
+            start = end;
+        });
+        if bad_order {
+            return None;
+        }
+        Some(Signature { c, z, hint })
+    }
+}

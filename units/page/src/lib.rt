@@ -1,220 +1,117 @@
-//! One page of plain text that a program shows at a port of its own machine, for whoever knows its key.
+//! The page: one question on each connection, as RFC 9112 has it, and the answer for whoever knows the key.
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-use shake::shake256;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpStream};
 use std::time::{Duration, Instant};
 
-/// What a question asks of the page.
+/// The head of a question: what it wants, and with which key.
 pub struct Question {
     pub method: String,
     pub path: String,
     pub key: String,
 }
 
-/// What the first bytes on a connection are.
 pub enum Asked {
+    /// There is more to come.
     Part,
     Whole(Question),
+    /// This is no question, so it is answered with this status.
     Refused(u16),
 }
 
-/// Where the head ends, if the empty line that ends it has come.
-fn head_end(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(4).position(|window| window == b"\r\n\r\n")
+/// The value of the first of these lines that is a header with this name. Names of headers have no large and small letters.
+fn header<'a>(lines: &'a str, name: &str) -> &'a str {
+    let value = |line: &'a str| line.split_once(':').filter(|(one, _)| one.eq_ignore_ascii_case(name)).map(|(_, value)| value.trim());
+    lines.split("\r\n").find_map(value).unwrap_or("")
 }
 
-/// The method and path of a first line, if it is a question line.
-fn first_line(line: &str) -> Option<(&str, &str)> {
-    let parts: Vec<&str> = line.split(' ').collect();
-    if parts.len() != 3 {
+fn question(head: &str) -> Option<Question> {
+    let (first, rest) = head.split_once("\r\n").unwrap_or((head, ""));
+    let words: Vec<&str> = first.split(' ').collect();
+    let [method, path, version] = words.as_slice() else {
+        return None;
+    };
+    if method.is_empty() || path.is_empty() || !["HTTP/1.0", "HTTP/1.1"].contains(version) {
         return None;
     }
-    let method = parts.get(0).copied().unwrap_or("");
-    let path = parts.get(1).copied().unwrap_or("");
-    let version = parts.get(2).copied().unwrap_or("");
-    if method.is_empty() || path.is_empty() {
-        return None;
-    }
-    match version {
-        "HTTP/1.1" | "HTTP/1.0" => Some((method, path)),
-        _ => None,
-    }
+    // RFC 9110, 11.1: the word before the key may have large and small letters.
+    let key = header(rest, "authorization").split_once(' ').filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer")).map_or("", |(_, key)| key);
+    Some(Question { method: method.to_string(), path: path.to_string(), key: key.to_string() })
 }
 
-/// The key of the first authorization line, or empty when there is none or it isn't a bearer.
-fn header_key(text: &str) -> String {
-    for line in text.split("\r\n").skip(1) {
-        let (name, value) = line.split_once(':').unwrap_or(("", ""));
-        if name.eq_ignore_ascii_case("authorization") {
-            let value = value.trim();
-            return value.strip_prefix("Bearer ").unwrap_or("").to_string();
-        }
-    }
-    String::new()
-}
-
-/// A head as a question, or the refusal of a first line that isn't one.
-fn parse_head(text: &str) -> Asked {
-    let first = text.split("\r\n").next().unwrap_or("");
-    match first_line(first) {
-        Some((method, path)) => Asked::Whole(Question {
-            method: method.to_string(),
-            path: path.to_string(),
-            key: header_key(text),
-        }),
-        None => Asked::Refused(400),
-    }
-}
-
-/// What the first bytes on a connection ask.
+/// What these bytes ask, which are the first ones on a connection.
 pub fn asked(bytes: &[u8]) -> Asked {
-    match head_end(bytes) {
-        Some(at) => {
-            let head = bytes.get(..at).unwrap_or(&[]);
-            let text = String::from_utf8_lossy(head);
-            parse_head(&text)
-        }
-        None => {
-            if bytes.len() > 16384 {
-                Asked::Refused(431)
-            } else {
-                Asked::Part
-            }
-        }
-    }
-}
-
-/// The word of a status in the first line of an answer.
-fn words(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        401 => "Unauthorized",
-        404 => "Not Found",
-        431 => "Request Header Fields Too Large",
-        _ => "Bad Request",
+    let text = String::from_utf8_lossy(bytes);
+    let Some((head, _)) = text.split_once("\r\n\r\n") else {
+        return if bytes.len() > 16384 { Asked::Refused(431) } else { Asked::Part };
+    };
+    match question(head) {
+        Some(it) => Asked::Whole(it),
+        None => Asked::Refused(400),
     }
 }
 
 /// An answer with this status and this text.
 pub fn written(status: u16, text: &str) -> Vec<u8> {
-    let reason = words(status);
-    format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}",
-        text.len()
-    )
-    .into_bytes()
+    let (word, needs) = match status {
+        200 => ("OK", ""),
+        401 => ("Unauthorized", "WWW-Authenticate: Bearer\r\n"),
+        404 => ("Not Found", ""),
+        431 => ("Request Header Fields Too Large", ""),
+        _ => ("Bad Request", ""),
+    };
+    let kind = "Content-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nConnection: close";
+    format!("HTTP/1.1 {status} {word}\r\n{kind}\r\n{needs}Content-Length: {}\r\n\r\n{text}", text.len()).into_bytes()
 }
 
-/// A key's SHAKE256, cut to the 32 bytes by which keys are compared.
-fn digest(key: &str) -> Vec<u8> {
-    shake256(&[key.as_bytes()]).take(32)
+/// Whether this is the key. Their digests are compared, so the time that it takes tells nothing of the key. An empty one opens nothing.
+fn is_key(one: &str, key: &str) -> bool {
+    let digest = |it: &str| shake::shake256(&[it.as_bytes()]).take(32);
+    !key.is_empty() && digest(one) == digest(key)
 }
 
-/// Whether two keys are the same, by their digests.
-fn same_key(left: &str, right: &str) -> bool {
-    digest(left) == digest(right)
-}
-
-/// What is answered, for this key and this text of the page.
+/// What is answered. The text is only made if it is wanted.
 pub fn reply<F: Fn() -> String>(asked: &Asked, key: &str, text: F) -> Vec<u8> {
     match asked {
         Asked::Part => written(400, ""),
         Asked::Refused(status) => written(*status, ""),
-        Asked::Whole(question) => {
-            if key.is_empty() || !same_key(&question.key, key) {
-                written(401, "a key is needed\n")
-            } else if question.method != "GET" || question.path != "/" {
-                written(404, "there is only GET /\n")
-            } else {
-                written(200, &text())
-            }
-        }
+        Asked::Whole(it) if !is_key(&it.key, key) => written(401, "a key is needed\n"),
+        Asked::Whole(it) if it.method == "GET" && it.path == "/" => written(200, &text()),
+        Asked::Whole(_) => written(404, "there is only GET /\n"),
     }
 }
 
-/// The time left of the whole work.
-fn left(started: Instant, millis: u64) -> Duration {
-    Duration::from_millis(millis).saturating_sub(started.elapsed())
+/// Reads what comes next, and says whether anything came before the time was over. A timeout of zero is refused, so then nothing comes.
+fn more(stream: &mut TcpStream, bytes: &mut Vec<u8>, end: Instant) -> bool {
+    let left = end.saturating_duration_since(Instant::now());
+    let mut some = [0u8; 4096];
+    let count = stream.set_read_timeout(Some(left)).and_then(|_| stream.read(&mut some)).unwrap_or(0);
+    bytes.extend_from_slice(some.get(..count).unwrap_or(&[]));
+    count > 0
 }
 
-/// One read: how many bytes came, or 0 when nothing came.
-fn read_some(stream: &mut TcpStream, buffer: &mut [u8], started: Instant, millis: u64) -> usize {
-    if stream.set_read_timeout(Some(left(started, millis))).is_err() {
-        return 0;
-    }
-    match stream.read(buffer) {
-        Ok(count) => count,
-        Err(_) => 0,
-    }
-}
-
-/// The question on a connection, read in parts until it is whole, refused, or nothing more comes.
-fn read_question(stream: &mut TcpStream, started: Instant, millis: u64) -> Asked {
-    let mut bytes: Vec<u8> = Vec::new();
-    let mut buffer = [0u8; 4096];
-    loop {
-        let count = read_some(stream, &mut buffer, started, millis);
-        if count == 0 {
-            return asked(&bytes);
-        }
-        let part = buffer.get(..count).unwrap_or(&[]);
-        bytes.extend_from_bytes(part);
-        match asked(&bytes) {
-            Asked::Part => {}
-            other => return other,
-        }
-    }
-}
-
-/// Shows the page on a connection, for its time.
-pub fn serve<F: Fn() -> String>(mut stream: TcpStream, millis: u64, key: &str, text: F) {
-    let started = Instant::now();
-    let state = read_question(&mut stream, started, millis);
-    let answer = reply(&state, key, text);
-    if stream.set_write_timeout(Some(left(started, millis))).is_err() {
-        let _ = stream.shutdown(Shutdown::Write);
-        let mut buffer = [0u8; 4096];
-        let _ = read_some(&mut stream, &mut buffer, started, millis);
-        return;
-    }
-    let _ = stream.write_all(&answer);
-    let _ = stream.shutdown(Shutdown::Write);
-    let mut buffer = [0u8; 4096];
-    while read_some(&mut stream, &mut buffer, started, millis) > 0 {}
-}
-
-/// What stands behind the first empty line, or empty when there is none.
-fn behind_head(bytes: &[u8]) -> String {
-    match head_end(bytes) {
-        Some(at) => {
-            let start = at.saturating_add(4);
-            let rest = bytes.get(start..).unwrap_or(&[]);
-            String::from_utf8_lossy(rest).to_string()
-        }
-        None => String::new(),
-    }
-}
-
-fn with_read_timeout(stream: TcpStream) -> std::io::Result<TcpStream> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    Ok(stream)
-}
-
-fn read_answer(stream: &mut TcpStream) -> std::io::Result<String> {
+fn question_on(stream: &mut TcpStream, end: Instant) -> Asked {
     let mut bytes = Vec::new();
-    stream.read_to_end(&mut bytes).and_then(|_| Ok(behind_head(&bytes)))
+    while more(stream, &mut bytes, end) {
+        match asked(&bytes) {
+            Asked::Part => (),
+            it => return it,
+        }
+    }
+    Asked::Part
 }
 
-/// Asks such a page of this machine.
-pub fn ask(port: u16, key: &str) -> std::io::Result<String> {
-    let request =
-        format!("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {key}\r\n\r\n");
-    TcpStream::connect(("127.0.0.1", port))
-        .and_then(with_read_timeout)
-        .and_then(|mut stream| {
-            stream.write_all(request.as_bytes()).and_then(|_| read_answer(&mut stream))
-        })
+/// Answers the one question on this connection, and lets go of it after this time at the latest.
+pub fn serve<F: Fn() -> String>(mut stream: TcpStream, millis: u64, key: &str, text: F) {
+    let end = Instant::now() + Duration::from_millis(millis);
+    let answer = reply(&question_on(&mut stream, end), key, text);
+    let left = end.saturating_duration_since(Instant::now());
+    // Whether the other side gets it is its own matter.
+    let _ = stream.set_write_timeout(Some(left)).and_then(|_| stream.write_all(&answer)).and_then(|_| stream.shutdown(Shutdown::Write));
+    // Whoever closes a connection with something unread in it may take the answer back. So the rest is read, too.
+    if answer.starts_with(b"HTTP/1.1 200") {
+        while more(&mut stream, &mut Vec::new(), end) {}
+    }
 }

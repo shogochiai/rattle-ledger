@@ -10,10 +10,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Drop)]
 pub struct Packet {
     pub name: String,
-    /// When it was made. Each packet of a machine has a greater time than the ones before it.
+    /// Each packet of a machine has a greater number than the ones before it.
+    pub number: u64,
+    /// When it was made.
     pub at: u64,
-    /// The time of an earlier packet of this machine that the board took, 90 seconds before at the least.
-    pub sure: u64,
     /// The machine has gone for good.
     pub left: bool,
     /// The line itself, with all that it says of the machine's daemons.
@@ -26,7 +26,7 @@ pub type Known = BTreeMap<String, Packet>;
 fn is_newer(it: &Packet, old: &Packet) -> bool
     ensures { result ≡ specs.is_newer it.now old.now }
 {
-    it.at.cmp(&old.at).then(it.line.cmp(&old.line)).is_gt()
+    it.number.cmp(&old.number).then(it.line.cmp(&old.line)).is_gt()
 }
 
 /// Takes in a packet, unless a newer one of its name is there.
@@ -39,20 +39,6 @@ pub fn take_in(known: &mut Known, it: Packet)
     known.insert(it.name.clone(), it);
 }
 
-/// The clock that all machines have in common: the newest time at which the board surely took what somebody wrote. A time that is later than
-/// the reader's own is nonsense and doesn't count.
-pub fn clock(known: &Known, now: u64) -> u64
-    ensures { result ≡ specs.clock now (specs.packets known.now) }
-{
-    let mut newest = 0;
-    for it in known.values() {
-        if it.sure <= now {
-            newest = it.sure.max(newest);
-        }
-    }
-    newest
-}
-
 /// What is told of a machine.
 #[derive(Copy, Clone, PartialEq)]
 pub enum Voice {
@@ -62,103 +48,86 @@ pub enum Voice {
     Left,
 }
 
-pub fn voice(it: &Packet, clock: u64) -> Voice
-    ensures { result ≡ specs.voice it.now clock }
+/// The last sign counts for 15 minutes in either direction. So whatever time a packet says, it speaks for half an hour at most.
+pub fn voice(it: &Packet, now: u64) -> Voice
+    ensures { result ≡ specs.voice it.now now }
 {
     if it.left {
         Voice::Left
-    } else if clock.saturating_sub(it.at) > 900 {
+    } else if now.abs_diff(it.at) > 900 {
         Voice::Silent
     } else {
         Voice::Here
     }
 }
 
-/// Whether there has been no sign of it for a week. Then only its name is told.
-pub fn is_past(it: &Packet, clock: u64) -> bool
-    ensures { result ≡ specs.is_past it.now clock }
+/// Whether it is time to look at the board: a minute after the last try, however that one ended. A clock that was set back stops nothing.
+pub fn is_due(tried: u64, now: u64) -> bool
+    ensures { result ≡ specs.is_due tried now }
 {
-    clock.saturating_sub(it.at) > 604800
+    now.abs_diff(tried) >= 60
 }
 
-/// Whether somebody is silent by the reader's own time, but not yet by the common clock. That is a reason to write: it moves the clock.
-pub fn seems_silent(known: &Known, now: u64) -> bool
-    ensures { result ≡ specs.seems_silent now (specs.clock now (specs.packets known.now)) (specs.packets known.now) }
+/// Whether the own packet has to be written anew after a look, though nothing is new. It is the sign that this machine is there.
+pub fn is_old(at: u64, now: u64) -> bool
+    ensures { result ≡ specs.is_old at now }
 {
-    let clock = clock(known, now);
-    for it in known.values() {
-        if voice(it, now) == Voice::Silent && voice(it, clock) == Voice::Here {
-            return true;
-        }
-    }
-    false
+    now.abs_diff(at) >= 300
 }
 
-/// The two times of the next packet, `at` and `sure`, from those of the last one that the board took.
-pub fn signed(at: u64, sure: u64, now: u64) -> (u64, u64)
-    ensures { at + 1 < 2 ^ 64 → result ≡ specs.signed at sure now }
-{
-    (at.saturating_add(1).max(now), if now.saturating_sub(at) >= 90 { at } else { sure })
-}
-
-#[derive(Copy, Clone, PartialEq)]
-pub enum Beat {
-    /// To read the board, and then to write the own place.
-    Push,
-    Read,
-    Rest,
-}
-
-/// What is to be done now. `pushed` is the time of the last packet that the board took, `tried` and `read` are those of the last try to
-/// write and to read. There is news as long as the board doesn't say of this machine what it is at, or if somebody seems to be silent.
-pub fn next(now: u64, pushed: u64, tried: u64, read: u64, news: bool) -> Beat
-    ensures { result ≡ specs.next now pushed tried read news }
-{
-    let gap = if news { 90 } else { 300 };
-    if now.abs_diff(pushed) >= gap && now.abs_diff(tried) >= 60 {
-        Beat::Push
-    } else if now.abs_diff(read) >= 60 {
-        Beat::Read
-    } else {
-        Beat::Rest
-    }
-}
-
-/// Whether the last look that went through is so long ago that an answer has to say so.
+/// Whether the last look that went through is so far from now that an answer has to say so. After a clock that was set back it lies ahead.
 pub fn is_cut_off(read: u64, now: u64) -> bool
     ensures { result ≡ specs.is_cut_off read now }
 {
-    now.saturating_sub(read) > 300
+    now.abs_diff(read) > 300
 }
 
-/// Whether somebody else writes with the same key: a copy of this home, or the one that this is a copy of. `there` is the value of the own
-/// place, or empty, and `mine` are the last ones that this home has sent or seen there.
-pub fn is_twin(there: &str, mine: &[String]) -> bool
-    ensures { result ≡ specs.is_twin there.now mine.now }
-{
-    if there.is_empty() {
-        return false;
-    }
-    for one in mine {
-        if one == there {
-            return false;
-        }
-    }
-    true
+/// Who wrote what is in the own place.
+#[derive(Copy, Clone, PartialEq)]
+pub enum Whose {
+    /// This home. It can write.
+    Mine,
+    /// It is newer than all that this home knows to have signed, and it isn't clear yet why. This home waits.
+    Unclear,
+    /// It was this home, but what it kept is older than that, or lost. It goes on from there.
+    Forgotten,
+    /// Another home that works with the same key, so one of the two is a copy. This one takes a new key.
+    Another,
 }
 
-/// Notes that this value is one of this home's own, when it is sent and when a look has shown it: it goes to the front, and the ten newest
-/// stay. So the one that is there never falls out, since a home looks before it sends.
-pub fn keep(mine: &mut Vec<String>, value: &str)
-    ensures { mine.new ≡ specs.kept value.now mine.old }
-{
-    let mut all = Vec::new();
-    all.push(value.to_string());
-    for one in &*mine {
-        if one != value {
-            all.push(one.clone());
+/// The number of the packet in the own place, and since when it is there.
+#[derive(Drop)]
+pub struct Watch {
+    pub number: u64,
+    pub since: u64,
+}
+
+impl Watch {
+    /// A look at the own place. `there` is the number of the packet in it, and `last` that of the newest one that this home has signed.
+    /// A home that works writes each six minutes. So whoever sees that the place changes has a living one beside it, and if it stays as it is
+    /// for eight minutes there is none.
+    pub fn look(&mut self, there: u64, last: u64, now: u64) -> Whose
+        ensures { self.new ≡ specs.watched self.old there now }
+        ensures whose { result ≡ specs.whose self.old there last now }
+    {
+        if there == self.number {
+            return if there <= last {
+                Whose::Mine
+            } else if now.saturating_sub(self.since) > 480 {
+                Whose::Forgotten
+            } else {
+                Whose::Unclear
+            };
+        }
+        let was_mine = self.number <= last;
+        self.number = there;
+        self.since = now;
+        if there <= last {
+            Whose::Mine
+        } else if was_mine {
+            Whose::Unclear
+        } else {
+            Whose::Another
         }
     }
-    all.truncate(10);
-    *mine = all;
 }

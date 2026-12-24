@@ -1,0 +1,273 @@
+//! Moments as text, in the RFC 3339 and HTTP date forms GitHub uses, and back.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+fn max_seconds() -> u64 {
+    253402300799
+}
+
+fn digit_value(byte: u8) -> Option<u64> {
+    if byte >= b'0' && byte <= b'9' {
+        Some(byte.saturating_sub(b'0') as u64)
+    } else {
+        None
+    }
+}
+
+fn two_digits_at(bytes: &[u8], start: usize) -> Option<u64> {
+    let high_byte = bytes.get(start).copied().unwrap_or(255);
+    let low_byte = bytes.get(start.saturating_add(1)).copied().unwrap_or(255);
+    let high = digit_value(high_byte)?;
+    let low = digit_value(low_byte)?;
+    Some(high.saturating_mul(10).saturating_add(low))
+}
+
+fn four_digits_at(bytes: &[u8], start: usize) -> Option<u64> {
+    let high = two_digits_at(bytes, start)?;
+    let low = two_digits_at(bytes, start.saturating_add(2))?;
+    Some(high.saturating_mul(100).saturating_add(low))
+}
+
+fn date_of_days(days: u64) -> (u64, u64, u64) {
+    let shifted = days.saturating_add(719468);
+    let era = shifted / 146097;
+    let day_of_era = shifted % 146097;
+    let year_of_era = day_of_era
+        .saturating_add(day_of_era / 36524)
+        .saturating_sub(day_of_era / 1460)
+        .saturating_sub(day_of_era / 146096)
+        / 365;
+    let year = year_of_era.saturating_add(era.saturating_mul(400));
+    let reduced_days = year_of_era
+        .saturating_mul(365)
+        .saturating_add(year_of_era / 4)
+        .saturating_sub(year_of_era / 100);
+    let day_of_year = day_of_era.saturating_sub(reduced_days);
+    let month_index = day_of_year.saturating_mul(5).saturating_add(2) / 153;
+    let day = day_of_year
+        .saturating_sub(month_index.saturating_mul(153).saturating_add(2) / 5)
+        .saturating_add(1);
+    let (adjusted_year, month) = if month_index < 10 {
+        (year, month_index.saturating_add(3))
+    } else {
+        (year.saturating_add(1), month_index.saturating_sub(9))
+    };
+    (adjusted_year, month, day)
+}
+
+fn days_of_date(year: u64, month: u64, day: u64) -> u64 {
+    let (adjusted_year, month_offset) = if month <= 2 {
+        (year.saturating_sub(1), month.saturating_add(9))
+    } else {
+        (year, month.saturating_sub(3))
+    };
+    let era = adjusted_year / 400;
+    let year_of_era = adjusted_year % 400;
+    let day_of_year = (153u64
+        .saturating_mul(month_offset)
+        .saturating_add(2)
+        / 5)
+        .saturating_add(day)
+        .saturating_sub(1);
+    let day_of_era = year_of_era
+        .saturating_mul(365)
+        .saturating_add(year_of_era / 4)
+        .saturating_sub(year_of_era / 100)
+        .saturating_add(day_of_year);
+    era.saturating_mul(146097)
+        .saturating_add(day_of_era)
+        .saturating_sub(719468)
+}
+
+fn seconds_of(year: u64, month: u64, day: u64, hour: u64, minute: u64, second: u64) -> u64 {
+    days_of_date(year, month, day)
+        .saturating_mul(86400)
+        .saturating_add(hour.saturating_mul(3600))
+        .saturating_add(minute.saturating_mul(60))
+        .saturating_add(second)
+}
+
+fn push_digit(out: &mut String, value: u64) {
+    let digits = b"0123456789";
+    let byte = digits.get((value % 10) as usize).copied().unwrap_or(b'0');
+    out.push(byte as char);
+}
+
+fn push_two(out: &mut String, value: u64) {
+    push_digit(out, value / 10);
+    push_digit(out, value % 10);
+}
+
+fn push_four(out: &mut String, value: u64) {
+    push_two(out, value / 100);
+    push_two(out, value % 100);
+}
+
+fn weekday_name(days: u64) -> &'static str {
+    let names: [&'static str; 7] = ["Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed"];
+    names
+        .get((days % 7) as usize)
+        .copied()
+        .unwrap_or("Thu")
+}
+
+fn month_name(month: u64) -> &'static str {
+    let names: [&'static str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    names
+        .get(month.saturating_sub(1) as usize)
+        .copied()
+        .unwrap_or("Jan")
+}
+
+fn month_of_name(bytes: &[u8], start: usize) -> Option<u64> {
+    let first = bytes.get(start).copied().unwrap_or(0) as u64;
+    let second = bytes.get(start.saturating_add(1)).copied().unwrap_or(0) as u64;
+    let third = bytes.get(start.saturating_add(2)).copied().unwrap_or(0) as u64;
+    let key = first
+        .saturating_mul(65536)
+        .saturating_add(second.saturating_mul(256))
+        .saturating_add(third);
+    match key {
+        0x4a616e => Some(1),
+        0x466562 => Some(2),
+        0x4d6172 => Some(3),
+        0x417072 => Some(4),
+        0x4d6179 => Some(5),
+        0x4a756e => Some(6),
+        0x4a756c => Some(7),
+        0x417567 => Some(8),
+        0x536570 => Some(9),
+        0x4f6374 => Some(10),
+        0x4e6f76 => Some(11),
+        0x446563 => Some(12),
+        _ => None,
+    }
+}
+
+fn rfc_fields(bytes: &[u8]) -> Option<Vec<u64>> {
+    let year = four_digits_at(bytes, 0)?;
+    let month = two_digits_at(bytes, 5)?;
+    let day = two_digits_at(bytes, 8)?;
+    let hour = two_digits_at(bytes, 11)?;
+    let minute = two_digits_at(bytes, 14)?;
+    let second = two_digits_at(bytes, 17)?;
+    let mut values: Vec<u64> = Vec::new();
+    values.push(year);
+    values.push(month);
+    values.push(day);
+    values.push(hour);
+    values.push(minute);
+    values.push(second);
+    Some(values)
+}
+
+fn http_fields(bytes: &[u8]) -> Option<Vec<u64>> {
+    let day = two_digits_at(bytes, 5)?;
+    let month = month_of_name(bytes, 8)?;
+    let year = four_digits_at(bytes, 12)?;
+    let hour = two_digits_at(bytes, 17)?;
+    let minute = two_digits_at(bytes, 20)?;
+    let second = two_digits_at(bytes, 23)?;
+    let mut values: Vec<u64> = Vec::new();
+    values.push(day);
+    values.push(month);
+    values.push(year);
+    values.push(hour);
+    values.push(minute);
+    values.push(second);
+    Some(values)
+}
+
+/// The RFC 3339 text of `seconds`, as GitHub writes it, or None after the year 9999.
+pub fn write(seconds: u64) -> Option<String> {
+    if seconds > max_seconds() {
+        return None;
+    }
+    let days = seconds / 86400;
+    let within = seconds % 86400;
+    let (year, month, day) = date_of_days(days);
+    let mut out = String::new();
+    push_four(&mut out, year);
+    out.push('-');
+    push_two(&mut out, month);
+    out.push('-');
+    push_two(&mut out, day);
+    out.push('T');
+    push_two(&mut out, within / 3600);
+    out.push(':');
+    push_two(&mut out, (within / 60) % 60);
+    out.push(':');
+    push_two(&mut out, within % 60);
+    out.push('Z');
+    Some(out)
+}
+
+/// The seconds of `text` when `write` makes exactly `text`, or None for every other text.
+pub fn read(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 20 {
+        return None;
+    }
+    let fields = rfc_fields(bytes)?;
+    let year = fields.get(0).copied().unwrap_or(0);
+    let month = fields.get(1).copied().unwrap_or(0);
+    let day = fields.get(2).copied().unwrap_or(0);
+    let hour = fields.get(3).copied().unwrap_or(0);
+    let minute = fields.get(4).copied().unwrap_or(0);
+    let second = fields.get(5).copied().unwrap_or(0);
+    let seconds = seconds_of(year, month, day, hour, minute, second);
+    if write(seconds) == Some(text.to_string()) {
+        Some(seconds)
+    } else {
+        None
+    }
+}
+
+/// The HTTP date text of `seconds`, as the Date header writes it, or None after the year 9999.
+pub fn write_http(seconds: u64) -> Option<String> {
+    if seconds > max_seconds() {
+        return None;
+    }
+    let days = seconds / 86400;
+    let within = seconds % 86400;
+    let (year, month, day) = date_of_days(days);
+    let mut out = String::new();
+    out.push_str(weekday_name(days));
+    out.push_str(", ");
+    push_two(&mut out, day);
+    out.push(' ');
+    out.push_str(month_name(month));
+    out.push(' ');
+    push_four(&mut out, year);
+    out.push(' ');
+    push_two(&mut out, within / 3600);
+    out.push(':');
+    push_two(&mut out, (within / 60) % 60);
+    out.push(':');
+    push_two(&mut out, within % 60);
+    out.push_str(" GMT");
+    Some(out)
+}
+
+/// The seconds of `text` when `write_http` makes exactly `text`, or None for every other text.
+pub fn read_http(text: &str) -> Option<u64> {
+    let bytes = text.as_bytes();
+    if bytes.len() != 29 {
+        return None;
+    }
+    let fields = http_fields(bytes)?;
+    let day = fields.get(0).copied().unwrap_or(0);
+    let month = fields.get(1).copied().unwrap_or(0);
+    let year = fields.get(2).copied().unwrap_or(0);
+    let hour = fields.get(3).copied().unwrap_or(0);
+    let minute = fields.get(4).copied().unwrap_or(0);
+    let second = fields.get(5).copied().unwrap_or(0);
+    let seconds = seconds_of(year, month, day, hour, minute, second);
+    if write_http(seconds) == Some(text.to_string()) {
+        Some(seconds)
+    } else {
+        None
+    }
+}

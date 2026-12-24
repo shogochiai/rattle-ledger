@@ -1,388 +1,210 @@
-//! The JSON texts that the program reads and writes, turned into the types of `machine` and back.
-//! Nothing here reads a file.
+//! The JSON that this program reads and writes, as docs/formats.md has it.
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
-use json::{Json, read, write};
-use machine::{Change, Daemon, Doing, Entry, Log, Now, State};
+use json::Json;
+use machine::{Change, Daemon, Doing, Log, Now, State};
 
-/// The file `own.json`: what a home keeps of itself.
+/// What a home keeps of itself: its name, the number of the newest packet that it has signed, and its log.
 pub struct Own {
     pub name: String,
-    pub mine: Vec<String>,
+    pub number: u64,
     pub log: Log,
 }
 
-/// The file `settings.json`: what a person sets.
+/// What a person sets.
 pub struct Settings {
     pub board: String,
     pub label: String,
     pub port: u16,
 }
 
-/// A text as JSON has it.
-pub fn quoted(text: &str) -> String {
-    write(&Json::Text(text.to_string()))
+/// Why a machine stands still whose program doesn't write its file any more.
+pub fn no_answer() -> &'static str {
+    "its program gives no answer"
 }
 
-fn joined(parts: &[String]) -> String {
-    let mut out = String::new();
-    if let Some((first, rest)) = parts.split_first() {
-        out.push_str(first);
-        for part in rest {
-            out.push(',');
-            out.push_str(part);
-        }
-    }
-    out
-}
-
-fn quoted_list(items: &[String]) -> String {
-    let mut parts = Vec::new();
-    for item in items {
-        parts.push(quoted(item));
-    }
-    joined(&parts)
-}
-
-/// The text under `name`, or empty when it isn't there.
-pub fn text(it: &Json, name: &str) -> Result<String, String> {
-    let Some(value) = it.get(name) else {
-        return Ok(String::new());
-    };
-    match value.text() {
-        Some(found) => Ok(found.to_string()),
-        None => Err(format!("{name} isn't a text")),
+fn is_object(it: &Json) -> bool {
+    match it {
+        Json::Object(_) => true,
+        _ => false,
     }
 }
 
-/// The whole number under `name`, or 0 when it isn't there.
+fn object<'a>(it: Option<&'a Json>, what: &str) -> Result<&'a Json, String> {
+    it.filter(|it| is_object(it)).ok_or(format!("{what} isn't an object"))
+}
+
+/// The whole number under this name, or 0 if there is none.
 pub fn whole(it: &Json, name: &str) -> Result<u64, String> {
-    let Some(value) = it.get(name) else {
-        return Ok(0);
-    };
-    match value.whole() {
-        Some(found) => Ok(found),
-        None => Err(format!("{name} isn't a whole number")),
+    match it.get(name) {
+        None => Ok(0),
+        Some(value) => value.whole().ok_or(format!("{name} isn't a whole number")),
     }
 }
 
-/// The truth under `name`, or false when it isn't there.
+/// The text under this name, or an empty one if there is none.
+pub fn text(it: &Json, name: &str) -> Result<String, String> {
+    match it.get(name) {
+        None => Ok(String::new()),
+        Some(value) => value.text().map(|text| text.to_string()).ok_or(format!("{name} isn't a text")),
+    }
+}
+
+fn short(it: &Json, name: &str) -> Result<String, String> {
+    Ok(text(it, name)?.chars().take(200).collect())
+}
+
+/// Whether `true` is under this name.
 pub fn flag(it: &Json, name: &str) -> Result<bool, String> {
-    let Some(value) = it.get(name) else {
-        return Ok(false);
-    };
-    match value.yes() {
-        Some(found) => Ok(found),
-        None => Err(format!("{name} isn't true or false")),
+    match it.get(name) {
+        None => Ok(false),
+        Some(value) => value.yes().ok_or(format!("{name} isn't true or false")),
     }
-}
-
-fn clipped(value: &str) -> String {
-    value.chars().take(200).collect()
-}
-
-fn short_text(it: &Json, name: &str) -> Result<String, String> {
-    Ok(clipped(&text(it, name)?))
 }
 
 fn items<'a>(it: &'a Json, name: &str) -> Result<&'a [Json], String> {
-    let Some(value) = it.get(name) else {
-        return Ok(&[]);
-    };
-    let Json::List(list) = value else {
-        return Err(format!("{name} isn't a list"));
-    };
-    if list.len() > 100 {
-        return Err(format!("{name} has more than 100 items"));
-    }
-    Ok(list.as_slice())
-}
-
-fn object_value<'a>(value: &'a Json, message: &str) -> Result<&'a Json, String> {
-    match value {
-        Json::Object(_) => Ok(value),
-        _ => Err(message.to_string()),
+    match it.get(name) {
+        None => Ok(&[]),
+        Some(Json::List(items)) if items.len() <= 100 => Ok(items.as_slice()),
+        Some(Json::List(_)) => Err(format!("{name} has more than 100 items")),
+        Some(_) => Err(format!("{name} isn't a list")),
     }
 }
 
-fn form_object(source: &str) -> Result<Json, String> {
-    let value = read(source)?;
-    match &value {
-        Json::Object(_) => {}
-        _ => return Err("this isn't an object".to_string()),
+/// The list of daemons, with each one read in this way.
+fn daemons<T>(it: &Json, read: fn(&Json) -> Result<T, String>) -> Result<Vec<T>, String> {
+    let mut all = Vec::new();
+    for one in items(it, "daemons")? {
+        all.push(read(object(Some(one), "a daemon")?)?);
     }
-    let form = whole(&value, "form")?;
+    Ok(all)
+}
+
+fn doing(it: &Json) -> Result<Doing, String> {
+    let work = short(it, "work")?;
+    if work.is_empty() {
+        return Ok(Doing::Free);
+    }
+    Ok(Doing::At { work, step: short(it, "step")?, title: short(it, "title")? })
+}
+
+fn daemon(it: &Json) -> Result<Daemon, String> {
+    Ok(Daemon { doing: doing(it)?, since: whole(it, "since")?, began: whole(it, "began")? })
+}
+
+fn ended(it: &Json) -> Result<String, String> {
+    Ok(text(it, "ended")?.chars().take(4000).collect())
+}
+
+fn state(it: &Json) -> Result<State, String> {
+    let it = object(it.get("state"), "state")?;
+    Ok(State {
+        program: short(it, "program")?,
+        still: short(it, "still")?,
+        ended: ended(it)?,
+        left: flag(it, "left")?,
+        daemons: daemons(it, daemon)?,
+    })
+}
+
+/// The object in a text of the form that this program knows.
+fn of_form(text: &str) -> Result<Json, String> {
+    let it = json::read(text)?;
+    let form = whole(object(Some(&it), "this")?, "form")?;
     if form != 1 {
         return Err(format!("this has form {form}, and this program knows form 1"));
     }
-    Ok(value)
+    Ok(it)
 }
 
-fn read_doing(it: &Json) -> Result<Doing, String> {
-    let work = short_text(it, "work")?;
-    if work.is_empty() {
-        let ended = short_text(it, "ended")?;
-        return Ok(Doing::Free { ended });
+/// What the file `now` says.
+pub fn read_now(text: &str) -> Result<Now, String> {
+    let it = of_form(text)?;
+    Ok(Now { program: short(&it, "program")?, still: short(&it, "still")?, ended: ended(&it)?, daemons: daemons(&it, doing)? })
+}
+
+/// The state in the first line of a packet.
+pub fn read_state(text: &str) -> Result<State, String> {
+    let first = text.split('\n').next().unwrap_or(text);
+    state(&of_form(first)?)
+}
+
+/// What the file `own.json` says. The transactions of an earlier start aren't kept.
+pub fn read_own(text: &str) -> Result<Own, String> {
+    let it = of_form(text)?;
+    Ok(Own { name: self::text(&it, "name")?, number: whole(&it, "number")?, log: Log { state: state(&it)?, last: Vec::new() } })
+}
+
+/// Whether an address has a login in it: an `@` before the path begins.
+fn has_login(address: &str) -> bool {
+    let (_, rest) = address.split_once("://").unwrap_or(("", ""));
+    let (host, _) = rest.split_once('/').unwrap_or((rest, ""));
+    host.contains('@')
+}
+
+/// What the file `settings.json` says.
+pub fn read_settings(text: &str) -> Result<Settings, String> {
+    let it = json::read(text)?;
+    let board = self::text(object(Some(&it), "this")?, "board")?;
+    if board.is_empty() {
+        return Err("this names no board".to_string());
     }
-    let step = short_text(it, "step")?;
-    let title = short_text(it, "title")?;
-    Ok(Doing::At { work, step, title })
-}
-
-fn read_daemon_doing(it: &Json) -> Result<Doing, String> {
-    let value = object_value(it, "a daemon isn't an object")?;
-    read_doing(value)
-}
-
-fn read_now_fields(it: &Json) -> Result<Now, String> {
-    let program = short_text(it, "program")?;
-    let processors = whole(it, "processors")?;
-    let memory = whole(it, "memory")?;
-    let still = short_text(it, "still")?;
-    let list = items(it, "daemons")?;
-    let mut daemons = Vec::new();
-    for value in list {
-        daemons.push(read_daemon_doing(value)?);
-    }
-    Ok(Now { program, processors, memory, still, daemons })
-}
-
-fn read_daemon(it: &Json) -> Result<Daemon, String> {
-    let doing = read_daemon_doing(it)?;
-    let since = whole(it, "since")?;
-    let began = whole(it, "began")?;
-    Ok(Daemon { doing, since, began })
-}
-
-fn read_state_fields(it: &Json) -> Result<State, String> {
-    let program = short_text(it, "program")?;
-    let processors = whole(it, "processors")?;
-    let memory = whole(it, "memory")?;
-    let still = short_text(it, "still")?;
-    let left = flag(it, "left")?;
-    let list = items(it, "daemons")?;
-    let mut daemons = Vec::new();
-    for value in list {
-        daemons.push(read_daemon(value)?);
-    }
-    Ok(State { program, processors, memory, still, daemons, left })
-}
-
-fn read_state(it: &Json) -> Result<State, String> {
-    match it.get("state") {
-        Some(value @ Json::Object(_)) => read_state_fields(value),
-        _ => Err("state isn't an object".to_string()),
-    }
-}
-
-fn read_change(it: &Json) -> Result<Change, String> {
-    if let Some(value) = it.get("enter") {
-        let value = object_value(value, "enter isn't an object")?;
-        return Ok(Change::Enter(read_now_fields(value)?));
-    }
-    if let Some(value) = it.get("is") {
-        let value = object_value(value, "is isn't an object")?;
-        let daemon = whole(value, "daemon")?;
-        let doing = read_doing(value)?;
-        let place = if daemon > 0 { daemon.saturating_sub(1) } else { 0 };
-        return Ok(Change::Is(place as usize, doing));
-    }
-    if it.get("note").is_some() {
-        let note = clipped(&text(it, "note")?);
-        return Ok(Change::Note(note));
-    }
-    if it.get("leave").is_some() {
-        if flag(it, "leave")? {
-            return Ok(Change::Leave);
-        }
-    }
-    Err("a transaction is of no known kind".to_string())
-}
-
-fn read_log_fields(it: &Json) -> Result<Log, String> {
-    let base = read_state(it)?;
-    let list = items(it, "log")?;
-    let mut rest = Vec::new();
-    for value in list {
-        let value = object_value(value, "a transaction isn't an object")?;
-        let at = whole(value, "time")?;
-        let change = read_change(value)?;
-        rest.push(Entry { at, change });
-    }
-    Ok(Log { base, rest })
-}
-
-/// Reads what `now` says.
-pub fn read_now(source: &str) -> Result<Now, String> {
-    let it = form_object(source)?;
-    read_now_fields(&it)
-}
-
-/// Reads the log in the first line of a packet.
-pub fn read_log(source: &str) -> Result<Log, String> {
-    let it = form_object(source)?;
-    read_log_fields(&it)
-}
-
-/// Reads `own.json`.
-pub fn read_own(source: &str) -> Result<Own, String> {
-    let it = form_object(source)?;
-    let log = read_log_fields(&it)?;
-    let name = text(&it, "name")?;
-    let list = items(&it, "mine")?;
-    let mut mine = Vec::new();
-    for value in list {
-        match value.text() {
-            Some(found) => mine.push(found.to_string()),
-            None => return Err("mine isn't a list of texts".to_string()),
-        }
-    }
-    Ok(Own { name, mine, log })
-}
-
-fn board_has_login(board: &str) -> bool {
-    let Some((_, after_scheme)) = board.split_once("://") else {
-        return false;
-    };
-    let authority = match after_scheme.split_once('/') {
-        Some((before, _)) => before,
-        None => after_scheme,
-    };
-    authority.contains('@')
-}
-
-/// Reads `settings.json`.
-pub fn read_settings(source: &str) -> Result<Settings, String> {
-    let value = read(source)?;
-    let it = object_value(&value, "this isn't an object")?;
-    let board = text(it, "board")?;
-    let label = text(it, "label")?;
-    let port = whole(it, "port")?;
-    if port > 65535 {
-        return Err("port is more than 65535".to_string());
-    }
-    if board_has_login(&board) {
+    if has_login(&board) {
         return Err("the address of the board has a login in it. git has its own, so take it out".to_string());
     }
-    let port = if port == 0 { 8471 } else { port as u16 };
+    let label = self::text(&it, "label")?;
+    let port = match whole(&it, "port")? {
+        0 => 8471,
+        port => u16::try_from(port).map_err(|_| "port is more than 65535".to_string())?,
+    };
     Ok(Settings { board, label, port })
 }
 
-fn doing_fields(doing: &Doing) -> String {
-    match doing {
-        Doing::At { work, step, title } => {
-            format!("\"work\":{},\"step\":{},\"title\":{}", quoted(work), quoted(step), quoted(title))
-        }
-        Doing::Free { ended } => format!("\"ended\":{}", quoted(ended)),
+/// A text as JSON has it.
+pub fn quoted(text: &str) -> String {
+    json::write(&Json::Text(text.to_string()))
+}
+
+/// What stands in the object of a daemon, each with a comma before it. Of a free one that is nothing.
+fn doing_text(it: &Doing) -> String {
+    match it {
+        Doing::At { work, step, title } => format!(",\"work\":{},\"step\":{},\"title\":{}", quoted(work), quoted(step), quoted(title)),
+        Doing::Free => String::new(),
     }
 }
 
-fn now_daemons(daemons: &[Doing]) -> String {
-    let mut parts = Vec::new();
-    for doing in daemons {
-        let mut item = String::new();
-        item.push('{');
-        item.push_str(&doing_fields(doing));
-        item.push('}');
-        parts.push(item);
-    }
-    let mut out = String::new();
-    out.push('[');
-    out.push_str(&joined(&parts));
-    out.push(']');
-    out
+fn head_text(program: &str, still: &str, ended: &str) -> String {
+    format!("\"program\":{},\"still\":{},\"ended\":{}", quoted(program), quoted(still), quoted(ended))
 }
 
-fn state_daemons(daemons: &[Daemon]) -> String {
-    let mut parts = Vec::new();
-    for daemon in daemons {
-        let mut item = String::new();
-        item.push('{');
-        item.push_str(&doing_fields(&daemon.doing));
-        item.push_str(&format!(",\"since\":{},\"began\":{}", daemon.since, daemon.began));
-        item.push('}');
-        parts.push(item);
-    }
-    let mut out = String::new();
-    out.push('[');
-    out.push_str(&joined(&parts));
-    out.push(']');
-    out
+fn now_text(it: &Now) -> String {
+    let daemons: Vec<String> = it.daemons.iter().map(|one| format!("{{{}}}", doing_text(one).trim_start_matches(','))).collect();
+    format!("{{{},\"daemons\":[{}]}}", head_text(&it.program, &it.still, &it.ended), daemons.join(","))
 }
 
-fn state_text(state: &State) -> String {
-    let mut out = String::new();
-    out.push_str("\"state\":{\"program\":");
-    out.push_str(&quoted(&state.program));
-    out.push_str(",\"processors\":");
-    out.push_str(&state.processors.to_string());
-    out.push_str(",\"memory\":");
-    out.push_str(&state.memory.to_string());
-    out.push_str(",\"still\":");
-    out.push_str(&quoted(&state.still));
-    out.push_str(",\"left\":");
-    out.push_str(if state.left { "true" } else { "false" });
-    out.push_str(",\"daemons\":");
-    out.push_str(&state_daemons(&state.daemons));
-    out.push('}');
-    out
+fn state_text(it: &State) -> String {
+    let text = |one: &Daemon| format!("{{\"since\":{},\"began\":{}{}}}", one.since, one.began, doing_text(&one.doing));
+    let daemons: Vec<String> = it.daemons.iter().map(text).collect();
+    format!("{{{},\"left\":{},\"daemons\":[{}]}}", head_text(&it.program, &it.still, &it.ended), it.left, daemons.join(","))
 }
 
-fn now_enter_text(now: &Now) -> String {
-    let mut out = String::new();
-    out.push_str("{\"program\":");
-    out.push_str(&quoted(&now.program));
-    out.push_str(",\"processors\":");
-    out.push_str(&now.processors.to_string());
-    out.push_str(",\"memory\":");
-    out.push_str(&now.memory.to_string());
-    out.push_str(",\"still\":");
-    out.push_str(&quoted(&now.still));
-    out.push_str(",\"daemons\":");
-    out.push_str(&now_daemons(&now.daemons));
-    out.push('}');
-    out
-}
-
-fn change_text(change: &Change) -> String {
-    match change {
-        Change::Enter(now) => format!("\"enter\":{}", now_enter_text(now)),
-        Change::Is(place, doing) => {
-            format!("\"is\":{{\"daemon\":{},{}}}", place.saturating_add(1), doing_fields(doing))
-        }
-        Change::Note(note) => format!("\"note\":{}", quoted(note)),
+fn change_text(it: &Change) -> String {
+    match it {
+        Change::Enter(now) => format!("\"enter\":{}", now_text(now)),
+        Change::Is(daemon, doing) => format!("\"is\":{{\"daemon\":{}{}}}", daemon.saturating_add(1), doing_text(doing)),
+        Change::Note { still, ended } => format!("\"note\":{{\"still\":{},\"ended\":{}}}", quoted(still), quoted(ended)),
         Change::Leave => "\"leave\":true".to_string(),
     }
 }
 
-fn entry_text(entry: &Entry) -> String {
-    format!("{{\"time\":{},{}}}", entry.at, change_text(&entry.change))
-}
-
-/// Writes a log as the end of an object that somebody has begun.
+/// How the first line of a packet ends: what the machine is at, and its newest transactions.
 pub fn log_text(log: &Log) -> String {
-    let mut entries = Vec::new();
-    for entry in &log.rest {
-        entries.push(entry_text(entry));
-    }
-    let mut out = String::new();
-    out.push_str(&state_text(&log.base));
-    out.push_str(",\"log\":[");
-    out.push_str(&joined(&entries));
-    out.push_str("]}");
-    out
+    let last: Vec<String> = log.last.iter().map(|one| format!("{{\"time\":{},{}}}", one.at, change_text(&one.change))).collect();
+    format!("\"state\":{},\"log\":[{}]}}", state_text(&log.state), last.join(","))
 }
 
-/// Writes `own.json`.
+/// The file `own.json`.
 pub fn write_own(own: &Own) -> String {
-    let mut out = String::new();
-    out.push_str("{\"form\":1,\"name\":");
-    out.push_str(&quoted(&own.name));
-    out.push_str(",\"mine\":[");
-    out.push_str(&quoted_list(&own.mine));
-    out.push_str("],");
-    out.push_str(&log_text(&own.log));
-    out.push('\n');
-    out
+    format!("{{\"form\":1,\"name\":{},\"number\":{},\"state\":{}}}\n", quoted(&own.name), own.number, state_text(&own.log.state))
 }

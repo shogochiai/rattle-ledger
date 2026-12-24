@@ -1,325 +1,222 @@
-//! The board: a git repository that machines share, and this machine's copy of it.
+//! The board in a git repository: this machine's copy of it, the look, and the write into the own place.
 #![targets("x86_64-linux")]
 #![dialect(Rust)]
 
 use process::{End, Limits, Program};
+use std::path::Path;
 
+/// The board, by the address or the path of its repository, and the home of this program, where the folder `board` is a copy of it.
 pub struct Board {
     pub address: String,
     pub home: String,
 }
 
+/// A place of the board: its name, what git calls the thing that lies there, and the text of it.
 pub struct Place {
     pub name: String,
     pub value: String,
     pub text: String,
 }
 
+/// What a look found: all places, and when the board answered by its own clock, if it told.
 pub struct Look {
     pub places: Vec<Place>,
     pub time: Option<u64>,
 }
 
+/// How git ended, and what it said.
 pub struct Said {
     pub end: End,
     pub output: Vec<u8>,
 }
 
-fn copy_folder(home: &str) -> String {
-    format!("{home}/board")
+/// What git gets of names: these, what makes it ask nothing, speak English and tell the time, and those of this process, but for git's own.
+fn names(more: &[String]) -> Vec<String> {
+    let mut names: Vec<String> = ["AUTHOR_NAME", "AUTHOR_EMAIL", "COMMITTER_NAME", "COMMITTER_EMAIL"].iter().map(|name| format!("GIT_{name}=ledger")).collect();
+    let ours = ["LC_ALL=C", "GIT_TERMINAL_PROMPT=0", "GIT_ASKPASS=", "GIT_TRACE_CURL=1", "GIT_TRACE_CURL_NO_DATA=1"];
+    names.extend(ours.iter().map(|it| it.to_string()));
+    names.extend(more.iter().cloned());
+    let mut others: Vec<String> = process::own_names();
+    let name = |it: &String| it.split_once('=').map(|(name, _)| name.to_string());
+    others.retain(|it| !(it.starts_with("GIT_") | names.iter().any(|one| name(one) == name(it))));
+    names.extend(others);
+    names
 }
 
-fn words(parts: &[&str]) -> Vec<String> {
-    parts.iter().map(|word| word.to_string()).collect()
+/// For git at work on what is here alone: nothing that the person has set counts.
+fn alone() -> Vec<String> {
+    ["HOME=/nonexistent", "XDG_CONFIG_HOME=/nonexistent", "GIT_CONFIG_NOSYSTEM=1"].iter().map(|it| it.to_string()).collect()
 }
 
-fn git_names() -> Vec<String> {
-    let fixed = [
-        "LC_ALL=C",
-        "GIT_TERMINAL_PROMPT=0",
-        "GIT_ASKPASS=",
-        "GIT_TRACE_CURL=1",
-        "GIT_TRACE_CURL_NO_DATA=1",
-        "GIT_AUTHOR_NAME=ledger",
-        "GIT_AUTHOR_EMAIL=ledger",
-        "GIT_COMMITTER_NAME=ledger",
-        "GIT_COMMITTER_EMAIL=ledger",
-    ];
-    process::own_names()
-        .into_iter()
-        .filter(|name| !["GIT_", "LC_ALL="].iter().any(|prefix| name.starts_with(*prefix)))
-        .chain(fixed.iter().map(|name| name.to_string()))
-        .collect()
+/// For a look without a login: what the person has set counts, but the file that has logins isn't found.
+fn without_login() -> Vec<String> {
+    vec!["HOME=/nonexistent".to_string(), format!("GIT_CONFIG_GLOBAL={}/.gitconfig", std::env::var("HOME").unwrap_or_default())]
 }
 
-fn run_git(folder: &str, extra: &[String]) -> Said {
-    let words: Vec<String> = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false"]
-        .iter()
-        .map(|word| word.to_string())
-        .chain(extra.iter().cloned())
-        .collect();
-    let program = Program {
-        words,
-        folder: folder.to_string(),
-        names: git_names(),
-        fence: None,
-    };
-    let limits = Limits { millis: 60_000, bytes: 16_777_216 };
-    match process::run(&program, &limits, || true) {
+fn ran(folder: &str, more: &[String], words: &[&str]) -> Said {
+    let words = ["git", "-c", "gc.auto=0", "-c", "maintenance.auto=false"].iter().chain(words).map(|it| it.to_string()).collect();
+    let program = Program { words, folder: folder.to_string(), names: names(more), fence: None };
+    match process::run(&program, &Limits { millis: 60_000, bytes: 16_777_216 }, || true) {
         Ok(ended) => Said { end: ended.end, output: ended.output },
-        Err(reason) => Said {
-            end: End::Unwanted,
-            output: format!("fatal: {reason}").into_bytes(),
-        },
-    }
-}
-
-fn went_well(end: &End) -> bool {
-    end == &End::Exited(0)
-}
-
-fn text_of(bytes: &[u8]) -> String {
-    String::from_utf8_lossy(bytes).into_owned()
-}
-
-fn first_line<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    text.lines().find(|line| line.starts_with(prefix))
-}
-
-fn first_reason(text: &str) -> Option<&str> {
-    first_line(text, "fatal: ")
-        .or_else(|| first_line(text, "error: "))
-        .or_else(|| first_line(text, "remote: "))
-}
-
-fn mentions_login(line: &str) -> bool {
-    ["Authentication failed", "could not read Username", "error: 403"]
-        .iter()
-        .any(|mark| line.contains(*mark))
-}
-
-fn with_reason(line: &str) -> String {
-    if mentions_login(line) {
-        format!("git: {line}. Its login isn't taken there")
-    } else {
-        format!("git: {line}")
+        Err(why) => Said { end: End::Unwanted, output: format!("fatal: {why}").into_bytes() },
     }
 }
 
 impl Said {
+    fn is_fine(&self) -> bool {
+        self.end == End::Exited(0)
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.output).to_string()
+    }
+
+    fn fine(&self) -> Result<(), String> {
+        if self.is_fine() { Ok(()) } else { Err(self.why()) }
+    }
+
+    /// What git said of its failure, in one line.
     pub fn why(&self) -> String {
-        if &self.end == &End::TimeUp {
+        if self.end == End::TimeUp {
             return "git: no answer within a minute".to_string();
         }
-        let text = text_of(&self.output);
-        match first_reason(&text) {
-            Some(line) => with_reason(line),
-            None => "git: it ended without a word".to_string(),
-        }
+        let text = self.text();
+        let of = |begin: &str| text.lines().find(|it| it.starts_with(begin));
+        let line = of("fatal: ").or(of("error: ")).or(of("remote: ")).unwrap_or("it ended without a word");
+        let needs_login = ["Authentication failed", "could not read Username", "error: 403"].iter().any(|it| line.contains(it));
+        let more = if needs_login { ". Its login isn't taken there" } else { "" };
+        format!("git: {line}{more}")
     }
 
+    /// Whether a look without a login shows that not everybody can read the board.
     pub fn is_private(&self) -> Result<(), String> {
-        if &self.end == &End::Exited(0) {
+        if self.is_fine() {
             return Err("Everybody can read this board, so this machine writes nothing there. Make its repository private.".to_string());
         }
-        if text_of(&self.output).contains("could not read Username") {
-            Ok(())
-        } else {
-            Err(self.why())
-        }
+        if self.text().contains("could not read Username") { Ok(()) } else { Err(self.why()) }
     }
 }
 
-fn after_recv_date(line: &str) -> Option<String> {
-    let prefix = "<= recv header: date: ";
-    let lower = line.to_ascii_lowercase();
-    let (before, _) = lower.split_once(prefix)?;
-    let skip = before.chars().count().saturating_add(prefix.len());
-    Some(line.chars().skip(skip).collect())
+/// When the server answered last, by the headers that git's trace shows.
+pub fn time(text: &str) -> Option<u64> {
+    let mut time = None;
+    for line in text.lines() {
+        let place = line.to_ascii_lowercase().find("<= recv header: date: ");
+        if let Some(date) = place.and_then(|at| line.get(at.saturating_add(22)..)) {
+            time = dates::read_http(date.trim()).or(time);
+        }
+    }
+    time
 }
 
-pub fn time(text: &str) -> Option<u64> {
-    let mut found = None;
-    for line in text.lines() {
-        if let Some(rest) = after_recv_date(line) {
-            if let Some(when) = dates::read_http(rest.trim()) {
-                found = Some(when);
-            }
-        }
+/// One place at the start of what git listed, and what follows it. What isn't a commit has no text, and no size stands there.
+fn place(output: &[u8]) -> Option<(Place, &[u8])> {
+    let parts: Vec<&[u8]> = output.splitn(2, |it| *it == b'\n').collect();
+    let [head, rest] = parts.as_slice() else {
+        return None;
+    };
+    let head = String::from_utf8_lossy(head).to_string();
+    let words: Vec<&str> = head.split(' ').collect();
+    let [name, value, size] = words.as_slice() else {
+        return None;
+    };
+    let size = format!("0{size}").parse::<usize>().ok()?;
+    let (text, rest) = rest.split_at(size.min(rest.len()));
+    let text = String::from_utf8_lossy(text).to_string();
+    Some((Place { name: name.to_string(), value: value.to_string(), text }, rest.strip_prefix(b"\n").unwrap_or(rest)))
+}
+
+/// The places in what git listed. If the list was cut, the last one has the text that came.
+pub fn places(output: &[u8]) -> Vec<Place> {
+    let mut found = Vec::new();
+    let mut rest = output;
+    while let Some((one, more)) = place(rest) {
+        found.push(one);
+        rest = more;
     }
     found
 }
 
-fn digit_value(byte: u8) -> Option<usize> {
-    match byte {
-        b'0'..=b'9' => Some(byte.saturating_sub(b'0') as usize),
-        _ => None,
-    }
-}
-
-fn read_size(bytes: &[u8]) -> Option<usize> {
-    let text = std::str::from_utf8(bytes).ok()?;
-    if text.is_empty() {
-        return Some(0);
-    }
-    if !bytes.iter().all(|byte| digit_value(*byte).is_some()) {
-        return None;
-    }
-    text.parse::<usize>().ok()
-}
-
-fn take_place(rest: &[u8]) -> Option<(Place, &[u8])> {
-    let line_end = rest.iter().position(|byte| *byte == b'\n')?;
-    let (header, with_newline) = rest.split_at(line_end);
-    let (_, after_line) = with_newline.split_at(1);
-    let parts: Vec<&[u8]> = header.split(|byte| *byte == b' ').collect();
-    let (name, value, size_text) = match parts.as_slice() {
-        [name, value, size] => (*name, *value, *size),
-        _ => return None,
-    };
-    let size = read_size(size_text)?;
-    let (text_bytes, from_text) = after_line.split_at_checked(size)?;
-    let (newline, after) = from_text.split_first()?;
-    if *newline != b'\n' {
-        return None;
-    }
-    Some((
-        Place { name: text_of(name), value: text_of(value), text: text_of(text_bytes) },
-        after,
-    ))
-}
-
-pub fn places(output: &[u8]) -> Option<Vec<Place>> {
-    let mut rest = output;
-    let mut all = Vec::new();
-    loop {
-        if rest.is_empty() {
-            return Some(all);
-        }
-        let (place, more) = take_place(rest)?;
-        all.push(place);
-        rest = more;
-    }
-}
-
-fn put_done(said: Said) -> Result<(), String> {
-    if went_well(&said.end) {
-        Ok(())
-    } else {
-        Err(said.why())
-    }
-}
-
-fn new_copy(home: &str) -> Said {
-    let copy = copy_folder(home);
-    let _ = std::fs::remove_dir_all(copy.as_str());
-    let _ = std::fs::create_dir(copy.as_str());
-    run_git(&copy, &words(&["init", "--quiet", "--bare", "."]))
-}
-
 impl Board {
+    fn copy(&self) -> String {
+        format!("{}/board", self.home)
+    }
+
+    /// git at work in the copy alone. It takes no other repository for it.
+    fn here(&self, words: &[&str]) -> Said {
+        let words: Vec<&str> = ["--git-dir=."].iter().chain(words).copied().collect();
+        ran(&self.copy(), &alone(), &words)
+    }
+
+    /// git at work with the board. A person may have set that it takes another address in place of this one. The longest rule wins, and here it is
+    /// the one that changes nothing.
+    fn there(&self, folder: &str, more: &[String], words: &[&str]) -> Said {
+        let one = format!("url.{}.insteadOf={}", self.address, self.address);
+        let other = format!("url.{}.pushInsteadOf={}", self.address, self.address);
+        let words: Vec<&str> = ["-c", &one, "-c", &other].iter().chain(words).copied().collect();
+        ran(folder, more, &words)
+    }
+
+    /// Makes a copy with nothing in it.
+    fn begin(&self) -> Result<(), String> {
+        let copy = self.copy();
+        let _ = std::fs::remove_dir_all(&copy);
+        let _ = std::fs::create_dir(&copy); // if this fails, so does git
+        ran(&copy, &alone(), &["init", "--quiet", "--bare", "--object-format=sha1", "."]).fine()
+    }
+
+    /// What was there at the last look, the small things first, or nothing if there was none or the copy is broken.
     pub fn kept(&self) -> Option<Vec<Place>> {
-        let extra = words(&[
-            "for-each-ref",
-            "--format=%(refname:lstrip=2) %(objectname) %(contents:size)%0a%(contents)",
-            "refs/places",
-        ]);
-        let said = run_git(&copy_folder(&self.home), &extra);
-        if went_well(&said.end) {
-            places(&said.output)
-        } else {
-            None
+        let format = "--format=%(refname:lstrip=2) %(objectname) %(contents:size)%0a%(contents)";
+        let said = self.here(&["for-each-ref", "--sort=objectsize", format, "refs/places"]);
+        if said.is_fine() { Some(places(&said.output)) } else { None }
+    }
+
+    fn fetched(&self) -> Result<Look, String> {
+        let what = "+refs/luci/nodes/*:refs/places/*";
+        let words = ["--git-dir=.", "fetch", "--quiet", "--no-tags", "--prune", "--no-write-fetch-head", &self.address, what];
+        let said = self.there(&self.copy(), &[], &words);
+        let places = said.fine().and_then(|_| self.kept().ok_or(said.why()))?;
+        self.here(&["prune", "--expire=now"]);
+        Ok(Look { places, time: time(&said.text()) })
+    }
+
+    /// If the board answers although a look has failed, the copy is at fault, and a new one is begun.
+    fn mend(&self) {
+        if self.there(&self.home, &[], &["ls-remote", &self.address, "HEAD"]).is_fine() {
+            let _ = self.begin();
         }
     }
 
-    fn fetch(&self) -> Said {
-        run_git(
-            &copy_folder(&self.home),
-            &words(&[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--prune",
-                "--no-write-fetch-head",
-                self.address.as_str(),
-                "+refs/luci/nodes/*:refs/places/*",
-            ]),
-        )
-    }
-
-    fn fetched(&self, said: &Said) -> Option<Vec<Place>> {
-        if went_well(&said.end) {
-            self.kept()
-        } else {
-            None
-        }
-    }
-
-    fn repair(&self) {
-        let said = run_git(
-            &self.home,
-            &words(&["ls-remote", self.address.as_str(), "HEAD"]),
-        );
-        if went_well(&said.end) {
-            let _ = new_copy(&self.home);
-        }
-    }
-
+    /// Reads the board.
     pub fn look(&self) -> Result<Look, String> {
-        let copy = copy_folder(&self.home);
-        if !std::fs::metadata(copy.as_str()).is_ok() {
-            let made = new_copy(&self.home);
-            if !went_well(&made.end) {
-                return Err(made.why());
-            }
+        if !Path::new(&self.copy()).is_dir() {
+            self.begin()?;
         }
-        let said = self.fetch();
-        if let Some(places) = self.fetched(&said) {
-            let _ = run_git(&copy_folder(&self.home), &words(&["prune", "--expire=now"]));
-            return Ok(Look { places, time: time(&text_of(&said.output)) });
-        }
-        self.repair();
-        Err(said.why())
+        self.fetched().inspect_err(|_| self.mend())
     }
 
-    fn without_login(&self) -> Result<(), String> {
-        let said = run_git(
-            &self.home,
-            &words(&["-c", "credential.helper=", "ls-remote", self.address.as_str(), "HEAD"]),
-        );
-        said.is_private()
-    }
-
+    /// What git will call the text in this file of the home once it lies in a place.
     pub fn value(&self, file: &str) -> Result<String, String> {
-        let tree = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-        let extra: Vec<String> = ["commit-tree", tree, "-F"]
-            .iter()
-            .map(|word| word.to_string())
-            .chain(std::iter::once(format!("../{file}")))
-            .collect();
-        let said = run_git(&copy_folder(&self.home), &extra);
-        if went_well(&said.end) {
-            let text = text_of(&said.output);
-            Ok(text.trim_end_matches('\n').to_string())
-        } else {
-            Err(said.why())
-        }
+        let empty = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+        let said = self.here(&["commit-tree", empty, "-F", &format!("../{file}")]);
+        said.fine().map(|_| said.text().trim().to_string())
     }
 
-    pub fn put(&self, name: &str, there: &str, value: &str) -> Result<(), String> {
-        if !self.address.starts_with('/') {
-            self.without_login()?;
+    /// Fails if everybody can read the board. A folder is for whoever can open it, and every other board has to ask for a login.
+    fn checked(&self) -> Result<(), String> {
+        if self.address.starts_with('/') {
+            return Ok(());
         }
-        let reference = format!("refs/luci/nodes/{name}");
-        let lease = format!("--force-with-lease={reference}:{there}");
-        let target = format!("{value}:{reference}");
-        let extra: Vec<String> = ["push", "--quiet", "--atomic"]
-            .iter()
-            .map(|word| word.to_string())
-            .chain(std::iter::once(lease))
-            .chain([self.address.as_str(), target.as_str()].iter().map(|word| word.to_string()))
-            .collect();
-        let said = run_git(&copy_folder(&self.home), &extra);
-        put_done(said)
+        self.there(&self.home, &without_login(), &["-c", "credential.helper=", "ls-remote", &self.address, "HEAD"]).is_private()
+    }
+
+    /// Puts this value into the place of this name, if `there` is still in it, or if nothing is and `there` is empty.
+    pub fn put(&self, name: &str, there: &str, value: &str) -> Result<(), String> {
+        self.checked()?;
+        let place = format!("refs/luci/nodes/{name}");
+        let (lease, what) = (format!("--force-with-lease={place}:{there}"), format!("{value}:{place}"));
+        let words = ["--git-dir=.", "-c", "core.hooksPath=/dev/null", "push", "--quiet", "--atomic", &lease, &self.address, &what];
+        self.there(&self.copy(), &[], &words).fine()
     }
 }

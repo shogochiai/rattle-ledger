@@ -1,0 +1,198 @@
+//! SHAKE128 and SHAKE256 of FIPS 202: bytes in, as many other bytes out as one asks for.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::array::from_fn;
+
+/// The rotation amounts for the 25 words of the state.
+fn turns() -> [u32; 25] {
+    [
+        0, 1, 62, 28, 27,
+        36, 44, 6, 55, 20,
+        3, 10, 43, 25, 39,
+        41, 45, 15, 21, 8,
+        18, 2, 61, 56, 14,
+    ]
+}
+
+/// The round constants of the 24 rounds of the permutation.
+fn round_constants() -> [u64; 24] {
+    [
+        0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+        0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+        0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+        0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+        0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+        0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008,
+    ]
+}
+
+/// Applies one round of the Keccak-f permutation with its constant and rotation amounts.
+fn round(state: &mut [u64; 25], constant: u64, turn: &[u32; 25]) {
+    let old = *state;
+    let c: [u64; 5] = from_fn(|x| {
+        old.get(x).copied().unwrap_or(0)
+            ^ old.get(x.saturating_add(5)).copied().unwrap_or(0)
+            ^ old.get(x.saturating_add(10)).copied().unwrap_or(0)
+            ^ old.get(x.saturating_add(15)).copied().unwrap_or(0)
+            ^ old.get(x.saturating_add(20)).copied().unwrap_or(0)
+    });
+    let d: [u64; 5] = from_fn(|x| {
+        c.get(x.saturating_add(4) % 5).copied().unwrap_or(0)
+            ^ c.get(x.saturating_add(1) % 5).copied().unwrap_or(0).rotate_left(1)
+    });
+    let after_theta: [u64; 25] = from_fn(|index| {
+        old.get(index).copied().unwrap_or(0)
+            ^ d.get(index % 5).copied().unwrap_or(0)
+    });
+    let b: [u64; 25] = from_fn(|destination| {
+        let column = destination % 5;
+        let row = destination / 5;
+        let product = 3usize.saturating_mul(column) % 5;
+        let remainder = row.saturating_add(5).saturating_sub(product) % 5;
+        let x = 3usize.saturating_mul(remainder) % 5;
+        let source = x.saturating_add(5usize.saturating_mul(column));
+        let value = after_theta.get(source).copied().unwrap_or(0);
+        let rotation = turn.get(source).copied().unwrap_or(0);
+        value.rotate_left(rotation)
+    });
+    *state = from_fn(|index| {
+        let x = index % 5;
+        let row_start = (index / 5).saturating_mul(5);
+        let next = (x.saturating_add(1) % 5).saturating_add(row_start);
+        let next2 = (x.saturating_add(2) % 5).saturating_add(row_start);
+        let center = b.get(index).copied().unwrap_or(0);
+        let left = !b.get(next).copied().unwrap_or(0);
+        let right = b.get(next2).copied().unwrap_or(0);
+        center ^ (left & right)
+    });
+    let _ = state.iter_mut().next().map(|word| *word ^= constant);
+}
+
+/// Applies the 24-round Keccak-f permutation to the 25-word state.
+fn permute(state: &mut [u64; 25]) {
+    let turn = turns();
+    let rounds = round_constants();
+    round(state, rounds.get(0).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(1).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(2).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(3).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(4).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(5).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(6).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(7).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(8).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(9).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(10).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(11).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(12).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(13).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(14).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(15).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(16).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(17).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(18).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(19).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(20).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(21).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(22).copied().unwrap_or(0), &turn);
+    round(state, rounds.get(23).copied().unwrap_or(0), &turn);
+}
+
+/// Xors one block into the state and permutes the state.
+fn absorb_block(state: &mut [u64; 25], block: &[u8]) {
+    let old = *state;
+    let (chunks, _) = block.as_chunks::<8>();
+    *state = from_fn(|index| {
+        old.get(index).copied().unwrap_or(0)
+            ^ u64::from_le_bytes(chunks.get(index).copied().unwrap_or([0u8; 8]))
+    });
+    permute(state);
+}
+
+/// Writes the first 168 bytes of the state into `block`, lowest byte of each word first.
+fn write_block(state: &[u64; 25], block: &mut [u8; 168]) {
+    *block = from_fn(|index| {
+        let word = state.get(index / 8).copied().unwrap_or(0);
+        let bytes = word.to_le_bytes();
+        bytes.get(index % 8).copied().unwrap_or(0)
+    });
+}
+
+/// Absorbs all parts in order, with SHAKE's padding, into a fresh state.
+fn absorb_parts(parts: &[&[u8]], rate: usize) -> [u64; 25] {
+    let mut bytes: Vec<u8> = Vec::new();
+    for part in parts {
+        bytes.extend_from_bytes(part);
+    }
+    let mut state = [0u64; 25];
+    if rate == 168 {
+        let padding = 168usize.saturating_sub(bytes.len() % 168);
+        bytes.push(0x1f);
+        bytes.extend_with_copies(0u8, padding.saturating_sub(1));
+        let _ = bytes.last_mut().map(|last| *last ^= 0x80);
+        bytes.chunks(168).for_each(|block| absorb_block(&mut state, block));
+    } else {
+        let padding = 136usize.saturating_sub(bytes.len() % 136);
+        bytes.push(0x1f);
+        bytes.extend_with_copies(0u8, padding.saturating_sub(1));
+        let _ = bytes.last_mut().map(|last| *last ^= 0x80);
+        bytes.chunks(136).for_each(|block| absorb_block(&mut state, block));
+    }
+    state
+}
+
+/// Makes a stream after absorbing all parts with the given output block size.
+fn started(parts: &[&[u8]], rate: usize) -> Stream {
+    let state = absorb_parts(parts, rate);
+    let mut block = [0u8; 168];
+    write_block(&state, &mut block);
+    Stream { state, block, rate, position: 0 }
+}
+
+/// A stream of bytes from SHAKE128 or SHAKE256, given one after another as asked.
+pub struct Stream {
+    state: [u64; 25],
+    block: [u8; 168],
+    rate: usize,
+    position: usize,
+}
+
+impl Stream {
+    /// Writes the next `out.len()` bytes of this stream into `out`.
+    pub fn fill(&mut self, out: &mut [u8]) {
+        if out.is_empty() {
+            return;
+        }
+        if self.position == self.rate {
+            permute(&mut self.state);
+            write_block(&self.state, &mut self.block);
+            self.position = 0;
+        }
+        let available = self.rate.saturating_sub(self.position);
+        let count = out.len().min(available);
+        let (head, tail) = out.split_at_mut(count);
+        head.iter_mut().zip(self.block.iter().skip(self.position)).for_each(
+            |(destination, byte)| *destination = *byte,
+        );
+        self.position = self.position.saturating_add(count);
+        self.fill(tail);
+    }
+
+    /// Gives the next `count` bytes of this stream.
+    pub fn take(&mut self, count: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; count];
+        self.fill(&mut bytes);
+        bytes
+    }
+}
+
+/// A stream of SHAKE128 of all parts in order, with 168-byte blocks.
+pub fn shake128(parts: &[&[u8]]) -> Stream {
+    started(parts, 168)
+}
+
+/// A stream of SHAKE256 of all parts in order, with 136-byte blocks.
+pub fn shake256(parts: &[&[u8]]) -> Stream {
+    started(parts, 136)
+}

@@ -1,0 +1,156 @@
+//! Bytes as text and back, as RFC 4648 says.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+/// The text of `bytes` in the standard alphabet, padded to a multiple of four with `=`.
+pub fn encode(bytes: &[u8]) -> String {
+    encode_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true, bytes)
+}
+
+/// The text of `bytes` in the URL alphabet, without `=`.
+pub fn encode_url(bytes: &[u8]) -> String {
+    encode_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false, bytes)
+}
+
+/// The bytes of `text` in the standard alphabet, or None unless `encode` makes `text`.
+pub fn decode(text: &str) -> Option<Vec<u8>> {
+    decode_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/", true, text)
+}
+
+/// The bytes of `text` in the URL alphabet, or None unless `encode_url` makes `text`.
+pub fn decode_url(text: &str) -> Option<Vec<u8>> {
+    decode_with(b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_", false, text)
+}
+
+fn symbol(alphabet: &[u8], value: u32) -> char {
+    alphabet.get(value as usize).copied().unwrap_or(b'A') as char
+}
+
+fn encode_with(alphabet: &[u8], pad: bool, bytes: &[u8]) -> String {
+    let mut text = String::new();
+    let (whole, rest) = bytes.as_chunks::<3>();
+    for chunk in whole {
+        let [a, b, c] = *chunk;
+        let first = (a >> 2) as u32;
+        let second = (((a & 3) << 4) | (b >> 4)) as u32;
+        let third = (((b & 15) << 2) | (c >> 6)) as u32;
+        let fourth = (c & 63) as u32;
+        text.push(symbol(alphabet, first));
+        text.push(symbol(alphabet, second));
+        text.push(symbol(alphabet, third));
+        text.push(symbol(alphabet, fourth));
+    }
+    if let Some((first, after_first)) = rest.split_first() {
+        let a = *first;
+        let first_value = (a >> 2) as u32;
+        if let Some((second, _)) = after_first.split_first() {
+            let b = *second;
+            let second_value = (((a & 3) << 4) | (b >> 4)) as u32;
+            let third_value = ((b & 15) << 2) as u32;
+            text.push(symbol(alphabet, first_value));
+            text.push(symbol(alphabet, second_value));
+            text.push(symbol(alphabet, third_value));
+            if pad {
+                text.push('=');
+            }
+        } else {
+            let second_value = ((a & 3) << 4) as u32;
+            text.push(symbol(alphabet, first_value));
+            text.push(symbol(alphabet, second_value));
+            if pad {
+                text.push('=');
+                text.push('=');
+            }
+        }
+    }
+    text
+}
+
+fn value_table(alphabet: &[u8]) -> &'static [u8] {
+    if alphabet.get(62).copied().unwrap_or(b'+') == b'-' {
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x3e\xff\xff\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\xff\xff\xff\xff\x3f\xff\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+    } else {
+        b"\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\x3e\xff\xff\xff\x3f\x34\x35\x36\x37\x38\x39\x3a\x3b\x3c\x3d\xff\xff\xff\xff\xff\xff\xff\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\xff\xff\xff\xff\xff\xff\x1a\x1b\x1c\x1d\x1e\x1f\x20\x21\x22\x23\x24\x25\x26\x27\x28\x29\x2a\x2b\x2c\x2d\x2e\x2f\x30\x31\x32\x33\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff"
+    }
+}
+
+fn decode_value(alphabet: &[u8], byte: u8) -> Option<u32> {
+    let value = value_table(alphabet).get(byte as usize).copied().unwrap_or(255);
+    if value < 64 {
+        Some(value as u32)
+    } else {
+        None
+    }
+}
+
+fn symbols_of(text: &str, pad: bool) -> Option<&[u8]> {
+    let bytes = text.as_bytes();
+    if pad {
+        if bytes.len() % 4 != 0 {
+            return None;
+        }
+        let double_eq: &[u8] = b"==";
+        let single_eq: &[u8] = b"=";
+        if let Some(rest) = bytes.strip_suffix(double_eq) {
+            return Some(rest);
+        }
+        if let Some(rest) = bytes.strip_suffix(single_eq) {
+            return Some(rest);
+        }
+    }
+    Some(bytes)
+}
+
+fn decode_quad(alphabet: &[u8], chunk: [u8; 4]) -> Option<u32> {
+    let [first, second, third, fourth] = chunk;
+    let v0 = decode_value(alphabet, first)?;
+    let v1 = decode_value(alphabet, second)?;
+    let v2 = decode_value(alphabet, third)?;
+    let v3 = decode_value(alphabet, fourth)?;
+    Some((v0 << 18) | (v1 << 12) | (v2 << 6) | v3)
+}
+
+fn decode_rest(alphabet: &[u8], rest: &[u8], output: &mut Vec<u8>) -> Option<()> {
+    match rest {
+        [] => Some(()),
+        [first, second] => {
+            let v0 = decode_value(alphabet, *first)?;
+            let v1 = decode_value(alphabet, *second)?;
+            if (v1 & 0x0f) != 0 {
+                return None;
+            }
+            output.push(((v0 << 2) | (v1 >> 4)) as u8);
+            Some(())
+        }
+        [first, second, third] => {
+            let v0 = decode_value(alphabet, *first)?;
+            let v1 = decode_value(alphabet, *second)?;
+            let v2 = decode_value(alphabet, *third)?;
+            if (v2 & 0x03) != 0 {
+                return None;
+            }
+            output.push(((v0 << 2) | (v1 >> 4)) as u8);
+            output.push((((v1 & 0x0f) << 4) | (v2 >> 2)) as u8);
+            Some(())
+        }
+        _ => None,
+    }
+}
+
+fn decode_symbols(alphabet: &[u8], symbols: &[u8]) -> Option<Vec<u8>> {
+    let mut output: Vec<u8> = Vec::new();
+    let (whole, rest) = symbols.as_chunks::<4>();
+    for chunk in whole {
+        let acc = decode_quad(alphabet, *chunk)?;
+        output.push((acc >> 16) as u8);
+        output.push((acc >> 8) as u8);
+        output.push(acc as u8);
+    }
+    decode_rest(alphabet, rest, &mut output)?;
+    Some(output)
+}
+
+fn decode_with(alphabet: &[u8], pad: bool, text: &str) -> Option<Vec<u8>> {
+    let symbols = symbols_of(text, pad)?;
+    decode_symbols(alphabet, symbols)
+}

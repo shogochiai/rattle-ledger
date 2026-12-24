@@ -2,50 +2,56 @@
 mod Claims where
 
 from Prim.Native.Nat use suc, zero
-from Rattle.board.specs.Board use Among, Packet, Text, an_outage_stops_the_clock, clock, find, packets, the_clock_is_not_ahead
 from Rattle.core.specs.Traits.Cmp use text_eq
 pub from Rattle.claim.types use Claim, Stands
-pub from Rattle.std.specs.Collections.BTree use entries, seen
+pub from Rattle.std.specs.Collections.BTree use seen
 from RattleGenerated.Prelude use Bool, List, None, Option, Some, [], cond, eqb, false, inl, inr, ltb, max, refl, true, ℕ,
-  ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
+  ◌||◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌∷◌, ◌⊎◌
 from std.List use append_assoc
 from std.Path use ap, sym, ◌∙◌
 
--- The last sign of the holder: its newest packet, or the claim itself.
-abbrev pub sign : Claim → Option Packet → ℕ
-sign c None = c.at
-sign c (Some p) = max p.at c.at
+-- A text is the list of its bytes.
+abbrev pub Text : Type 0
+Text = List ℕ
 
-abbrev pub stands : Option Claim → (me : Text) → (known : List (Text × Packet)) → (clock : ℕ) → Stands
-stands None me known clock = Stands.Free
-stands (Some c) me known clock = cond (text_eq c.name me) Stands.Mine
-  (cond (ltb 3600 (clock - sign c (find c.name known))) Stands.Free Stands.Theirs)
+abbrev pub stands : Option Claim → (me : Text) → (sure now : ℕ) → Stands
+stands None me sure now = Stands.Free
+stands (Some c) me sure now = cond (text_eq c.name me) Stands.Mine
+  (cond (ltb 3600 (sure - c.at) || ltb 60 (c.at - now)) Stands.Free Stands.Theirs)
 
-free_is_late : (c : Claim) (me : Text) (known : List (Text × Packet)) (clock : ℕ) → stands (Some c) me known clock ≡ Stands.Free
-    → sign c (find c.name known) + 3600 < clock
-free_is_late c me known clock e = go (text_eq c.name me) refl
+free_is_late : (c : Claim) (me : Text) (sure now : ℕ) → c.at ≤ now + 60 → stands (Some c) me sure now ≡ Stands.Free → c.at + 3600 < sure
+free_is_late c me sure now a e = go (text_eq c.name me) refl
   where
-    go : (b : Bool) → text_eq c.name me ≡ b → sign c (find c.name known) + 3600 < clock
+    go : (b : Bool) → text_eq c.name me ≡ b → c.at + 3600 < sure
     go true t = absurd (grind_qf (t, e))
-    go false t = grind_qf (t, e)
+    go false t = grind_qf (t, a, e)
 
--- Whoever gave a sign within the last hour keeps what it has, whatever the others say of the time.
-pub a_living_holder_keeps_it : (c : Claim) (me : Text) (known : List (Text × Packet)) (now : ℕ) → now ≤ sign c (find c.name known) + 3600
-    → stands (Some c) me known (clock now (packets known)) ≢ Stands.Free
-a_living_holder_keeps_it c me known now h e =
-    omega (h, free_is_late c me known (clock now (packets known)) e, the_clock_is_not_ahead now (packets known))
+-- Whoever has written its claim within the last hour keeps it.
+pub a_living_holder_keeps_it : (c : Claim) (me : Text) (now sure : ℕ) → sure ≤ now → c.at ≤ now + 60 → now ≤ c.at + 3600
+    → stands (Some c) me sure now ≢ Stands.Free
+a_living_holder_keeps_it c me now sure s a h e = omega (s, h, free_is_late c me sure now a e)
 
--- And while the board takes nothing, and for 90 seconds after it, nobody loses what it had when that began.
-pub an_outage_takes_no_claim : (stop end now : ℕ) (c : Claim) (me : Text) (known : List (Text × Packet))
-    → ((p : Packet) → Among p (packets known) → (p.sure ≤ stop) ⊎ ((end ≤ p.sure) × (p.sure + 90 ≤ now))) → now < end + 90
-    → stop ≤ sign c (find c.name known) + 3600 → stands (Some c) me known (clock now (packets known)) ≢ Stands.Free
-an_outage_takes_no_claim stop end now c me known each early h e =
-    omega (h, free_is_late c me known (clock now (packets known)) e, an_outage_stops_the_clock stop end now (packets known) each early)
+-- From the time `stop` to the time `end` the board takes nothing. So the sure time is one from before that, or one from after it that is 90
+-- seconds old: until everybody has had 90 seconds to get through again, nobody loses what it had when that began.
+pub an_outage_takes_no_claim : (stop end now sure : ℕ) (c : Claim) (me : Text) → (sure ≤ stop) ⊎ ((end ≤ sure) × (sure + 90 ≤ now))
+    → now < end + 90 → c.at ≤ now + 60 → stop ≤ c.at + 3600 → stands (Some c) me sure now ≢ Stands.Free
+an_outage_takes_no_claim stop end now sure c me (inl b) early ahead h e = omega (b, h, free_is_late c me sure now ahead e)
+an_outage_takes_no_claim stop end now sure c me (inr (a, b)) early ahead h e = omega (a, b, early)
 
--- And whoever gives no sign for an hour by the common clock holds up nobody any longer.
-pub a_silent_holder_lets_go : (c : Claim) (me : Text) (known : List (Text × Packet)) (clock : ℕ) → text_eq c.name me ≡ false
-    → sign c (find c.name known) + 3600 < clock → stands (Some c) me known clock ≡ Stands.Free
-a_silent_holder_lets_go c me known clock n h = grind_qf (n, h)
+-- And whoever gives no sign for an hour holds up nobody any longer.
+pub a_silent_holder_lets_go : (c : Claim) (me : Text) (sure now : ℕ) → text_eq c.name me ≡ false → c.at + 3600 < sure
+    → stands (Some c) me sure now ≡ Stands.Free
+a_silent_holder_lets_go c me sure now n h = grind_qf (n, h)
+
+-- Whatever time somebody wrote into it: a claim that nobody writes anew holds the work for an hour and a minute at most.
+pub no_claim_holds_for_long : (c : Claim) (me : Text) (first now before sure : ℕ) → stands (Some c) me before first ≡ Stands.Theirs
+    → first + 3660 < sure → stands (Some c) me sure now ≡ Stands.Free
+no_claim_holds_for_long c me first now before sure e late = go (text_eq c.name me) refl (ltb 60 (c.at - first)) refl
+  where
+    go : (b : Bool) → text_eq c.name me ≡ b → (d : Bool) → ltb 60 (c.at - first) ≡ d → stands (Some c) me sure now ≡ Stands.Free
+    go true t d a = absurd (grind_qf (t, e))
+    go false t true a = absurd (grind_qf (t, a, e))
+    go false t false a = grind_qf (t, a, late)
 
 -- ---- A work and its claim on the board
 
@@ -93,6 +99,28 @@ abbrev pub steps : Work → List Move → Work
 steps w [] = w
 steps w (m ∷ rest) = steps (step w m) rest
 
+-- What a push says that it saw in the claim's place. A person says nothing.
+abbrev pub named : Move → Option (Option ℕ)
+named (Take seen) = Some seen
+named (Write own line) = Some (Some own)
+named (Back own) = Some (Some own)
+named Ends = None
+
+-- A claim goes only by a push that names it, or by a person.
+pub a_claim_goes_only_so : (w : Work) (m : Move) → (step w m).claim ≢ w.claim → (named m ≡ None) ⊎ (named m ≡ Some w.claim)
+a_claim_goes_only_so w Ends n = inl refl
+a_claim_goes_only_so w (Back own) n = inr (grind_qf n)
+a_claim_goes_only_so w (Write own line) n = inr (grind_qf n)
+a_claim_goes_only_so w (Take None) n = go w.claim refl
+  where
+    go : (c : Option ℕ) → w.claim ≡ c → (named (Take None) ≡ None) ⊎ (named (Take None) ≡ Some w.claim)
+    go None is = inr (ap Some (sym is))
+    go (Some a) is = absurd (n (grind_qf is))
+a_claim_goes_only_so w (Take (Some a)) n = inr (grind_qf n)
+
+pub a_person_ends_it : (w : Work) → (step w Ends).claim ≡ None
+a_person_ends_it w = refl
+
 -- Whatever is written about the work comes from the one whose claim stands at that moment.
 pub only_the_holder_writes : (w : Work) (m : Move) → (step w m).lines ≢ w.lines → (own line : ℕ) × (m ≡ Write own line) × (w.claim ≡ Some own)
 only_the_holder_writes w (Take seen) n = absurd (grind_qf n)
@@ -116,6 +144,42 @@ pub a_former_holder_is_refused : (own : ℕ) (w : Work) (all : List Move) (line 
 a_former_holder_is_refused own w [] line h n = (grind_qf n, grind_qf n)
 a_former_holder_is_refused own w (m ∷ rest) line h n =
     let (i, k) = stays_past own w m (h, n) in a_former_holder_is_refused own (step w m) rest line i k
+
+-- So far no value from `fresh` on was used. It stays so.
+abbrev pub IsSane : Work → Type 0
+IsSane w = (own : ℕ) → w.claim ≡ Some own → own < w.fresh
+
+pub stays_sane : (w : Work) (m : Move) → IsSane w → IsSane (step w m)
+stays_sane w Ends h own e = absurd (grind_qf e)
+stays_sane w (Take seen) h own e = go (is_same w.claim seen) refl
+  where
+    go : (b : Bool) → is_same w.claim seen ≡ b → own < (step w (Take seen)).fresh
+    go true t = grind_qf (t, e)
+    go false t = let same : w.claim ≡ Some own = grind_qf (t, e) in grind_qf (t, h own same)
+stays_sane w (Write mine line) h own e = go (is_same w.claim (Some mine)) refl
+  where
+    go : (b : Bool) → is_same w.claim (Some mine) ≡ b → own < (step w (Write mine line)).fresh
+    go true t = grind_qf (t, e)
+    go false t = let same : w.claim ≡ Some own = grind_qf (t, e) in grind_qf (t, h own same)
+stays_sane w (Back mine) h own e = go (is_same w.claim (Some mine)) refl
+  where
+    go : (b : Bool) → is_same w.claim (Some mine) ≡ b → own < (step w (Back mine)).fresh
+    go true t = absurd (grind_qf (t, e))
+    go false t = let same : w.claim ≡ Some own = grind_qf (t, e) in grind_qf (t, h own same)
+
+-- The holder of a claim, once anybody else took it or a person took it off, writes nothing more with it.
+pub whoever_lost_it_is_refused : (own : ℕ) (w : Work) (m : Move) (all : List Move) (line : ℕ) → IsSane w → w.claim ≡ Some own
+    → (step w m).claim ≢ Some own → step (steps (step w m) all) (Write own line) ≡ steps (step w m) all
+whoever_lost_it_is_refused own w m all line sane had lost =
+    (a_former_holder_is_refused own (step w m) all line (more m) lost).0
+  where
+    used : own < w.fresh
+    used = sane own had
+    more : (m : Move) → own < (step w m).fresh
+    more (Take seen) = grind_qf used
+    more (Write mine line) = grind_qf used
+    more (Back mine) = grind_qf used
+    more Ends = used
 
 -- What was written stays, from hand to hand.
 pub the_work_only_grows : (w : Work) (all : List Move) → (more : List ℕ) × ((steps w all).lines ≡ more ++ w.lines)
