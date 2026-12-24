@@ -1,0 +1,226 @@
+//! One machine's part in the ledger, second for second: when it reads the board and writes its place there, and what it knows of all.
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use answer::Seen;
+use board::{Known, Packet, Watch, Whose};
+use git::{Board, Place};
+use home::Ear;
+use machine::{Change, Log};
+use mldsa::Private;
+use std::fs::File;
+use texts::{Own, Settings};
+
+/// How the board's clock goes: what it showed at the last look, and what this machine's own clock showed then.
+pub struct Clock {
+    board: u64,
+    own: u64,
+}
+
+impl Clock {
+    /// What the board's clock shows when this machine's own one shows `wall`.
+    pub fn at(&self, wall: u64) -> u64 {
+        self.board.saturating_add(wall).saturating_sub(self.own)
+    }
+}
+
+pub struct Node {
+    home: String,
+    /// While this is open, no other process works with the home.
+    lock: File,
+    label: String,
+    board: Board,
+    key: Private,
+    own: Own,
+    ear: Ear,
+    clock: Clock,
+    /// When it tried to look last, and when a look went through.
+    tried: u64,
+    read: u64,
+    known: Known,
+    unread: Vec<String>,
+    /// What is in the own place: what git calls it, the packet, and since when.
+    value: String,
+    there: Option<Packet>,
+    watch: Watch,
+    trouble: String,
+    disk: String,
+}
+
+fn failure(it: Result<(), String>) -> String {
+    it.err().unwrap_or_default()
+}
+
+impl Node {
+    /// Takes the home for this process, with what the last start left there.
+    pub fn open(home: &str, settings: &Settings) -> Result<Node, String> {
+        let lock = home::lock(home)?;
+        let key = home::key(home)?;
+        let mut own = home::own(home)?;
+        let public = key.public().bytes();
+        if !packet::is_name_of(&own.name, public) {
+            own.name = packet::name_of(&settings.label, public);
+            own.number = 0;
+        }
+        let mut node = Node {
+            home: home.to_string(),
+            lock,
+            label: settings.label.clone(),
+            board: Board { address: settings.board.clone(), home: home.to_string() },
+            key,
+            own,
+            ear: Ear::default(),
+            clock: Clock { board: 0, own: 0 },
+            tried: 0,
+            read: 0,
+            known: Known::new(),
+            unread: Vec::new(),
+            value: String::new(),
+            there: None,
+            watch: Watch { number: 0, since: 0 },
+            trouble: String::new(),
+            disk: String::new(),
+        };
+        node.take(&node.board.kept().unwrap_or_default());
+        Ok(node)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.own.name
+    }
+
+    /// A clock that shows the same, for whoever answers meanwhile.
+    pub fn clock(&self) -> Clock {
+        Clock { board: self.clock.board, own: self.clock.own }
+    }
+
+    /// Takes in what was found on the board. What isn't there any more isn't known any more.
+    fn take(&mut self, places: &[Place]) {
+        self.known.retain(|name, _| places.iter().any(|it| it.name == *name));
+        self.unread = Vec::new();
+        for place in places {
+            match packet::read(&place.name, &place.text) {
+                Ok(it) => board::take_in(&mut self.known, it),
+                Err(_why) => self.unread.push(place.name.clone()),
+            }
+        }
+        let mine = places.iter().find(|it| it.name == self.own.name);
+        self.value = mine.map_or(String::new(), |it| it.value.clone());
+        self.there = mine.and_then(|it| packet::read(&it.name, &it.text).ok());
+    }
+
+    fn save(&mut self) -> Result<(), String> {
+        let saved = home::replace(&self.home, "own.json", texts::write_own(&self.own).as_bytes());
+        self.disk = failure(saved.clone());
+        saved
+    }
+
+    /// Sees who wrote what is in the own place.
+    fn settle(&mut self) -> Result<(), String> {
+        let there = self.there.as_ref().map_or(0, |it| it.number);
+        match self.watch.look(there, self.own.number, self.read) {
+            Whose::Mine => (),
+            Whose::Unclear => {
+                let what = "The board has a newer packet of this machine than it remembers. It writes nothing for eight minutes, to see whether a copy of it is at work.";
+                return Err(what.to_string());
+            }
+            Whose::Forgotten => {
+                self.own.number = there;
+                // If that is of a newer form, the log of this home goes on.
+                if let Some(state) = self.there.as_ref().and_then(|it| texts::read_state(&it.line).ok()) {
+                    self.own.log = Log { state, last: Vec::new() };
+                }
+            }
+            Whose::Another => {
+                self.key = home::new_key(&self.home)?;
+                let name = packet::name_of(&format!("copy-{}", self.label), self.key.public().bytes());
+                self.own = Own { name, number: 0, log: Log::new() };
+                (self.value, self.there) = (String::new(), None);
+            }
+        }
+        Ok(())
+    }
+
+    fn look<F: Fn() -> u64>(&mut self, wall: &F) -> Result<(), String> {
+        let look = self.board.look()?;
+        // Some boards tell no time. Then the clock goes on as it did.
+        if let Some(board) = look.time {
+            self.clock = Clock { board, own: wall() };
+        }
+        self.read = self.clock.at(wall());
+        self.take(&look.places);
+        self.settle()
+    }
+
+    /// This machine's next packet, if it is made at this time.
+    fn packet(&self, now: u64) -> Packet {
+        let number = self.own.number.saturating_add(1).max(now);
+        let line = packet::line(&self.own.name, number, now, self.key.public().bytes(), &self.own.log);
+        Packet { name: self.own.name.clone(), number, at: now, left: self.own.log.state.left, line }
+    }
+
+    /// Writes the own place. The number is kept before anybody can see it, so none is there twice.
+    fn push(&mut self, now: u64) -> Result<(), String> {
+        let it = self.packet(now);
+        self.own.number = it.number;
+        self.save()?;
+        home::replace(&self.home, "packet", packet::write(&it.line, &self.key, &home::random()).as_bytes())?;
+        let value = self.board.value("packet")?;
+        self.board.put(&self.own.name, &self.value, &value)?;
+        (self.value, self.there) = (value, Some(it.clone()));
+        board::take_in(&mut self.known, it);
+        Ok(())
+    }
+
+    /// Whether the board says of this machine what it is at, and hasn't said it for long.
+    fn is_told(&self, now: u64) -> bool {
+        let log = texts::log_text(&self.own.log);
+        self.there.as_ref().is_some_and(|it| it.line.ends_with(&log) && !board::is_old(it.at, now))
+    }
+
+    /// Takes in what this machine is at now.
+    fn hear(&mut self, own: u64) {
+        let said = home::said(&self.home, &mut self.ear, &self.own.log.state, own);
+        if self.own.log.take_in(self.clock.at(own), &said) {
+            let _ = self.save(); // what is wrong with the disk is told from now on
+        }
+    }
+
+    /// One second of the program. Once a minute it looks, and then it writes its place if the board doesn't say what there is to say. The look
+    /// comes first, since it puts the clock right, and the times in the log are by that clock.
+    pub fn turn<F: Fn() -> u64>(&mut self, wall: F) {
+        if !board::is_due(self.tried, self.clock.at(wall())) {
+            return self.hear(wall());
+        }
+        self.trouble = failure(self.look(&wall));
+        self.tried = self.clock.at(wall());
+        self.hear(wall());
+        let now = self.clock.at(wall());
+        if self.trouble.is_empty() && !self.is_told(now) {
+            self.trouble = failure(self.push(now));
+        }
+    }
+
+    /// Says goodbye for good.
+    pub fn leave<F: Fn() -> u64>(&mut self, wall: F) -> Result<(), String> {
+        self.look(&wall)?;
+        let now = self.clock.at(wall());
+        self.own.log.add(now, Change::Leave);
+        self.push(now)
+    }
+
+    /// What is wrong here, if anything.
+    pub fn trouble(&self) -> Vec<String> {
+        let mut all = vec![self.disk.clone(), self.trouble.clone()];
+        all.retain(|it| !it.is_empty());
+        all.dedup(); // a file that can't be replaced stops what comes after it
+        all
+    }
+
+    /// All that an answer needs, with this machine's own newest packet in it as it would be made at this time.
+    pub fn seen(&self, wall: u64) -> Seen {
+        let mut known = self.known.clone();
+        board::take_in(&mut known, self.packet(self.clock.at(wall)));
+        Seen { me: self.own.name.clone(), known, read: self.read, unread: self.unread.clone(), trouble: self.trouble() }
+    }
+}

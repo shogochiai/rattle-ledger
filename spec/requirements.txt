@@ -329,3 +329,71 @@ text: `read(place, text)` gives the packet when the text is two lines each with 
   value that isn't an object has no names, a key that isn't base64 stands for no bytes, a key that isn't 2592 bytes has
   signed nothing, and a second line that isn't base64 is no signature.
 tests: t_packet::nobody_elses_packet_counts, t_packet::other_packets_are_refused, t_packet::a_newer_form_counts
+[REQ_NODE_COMES]
+title: A machine comes onto the board with its first look
+text: A new home has a name from the start: its label, `-` and 16 more characters. As long as it was told nothing, the
+  machine counts as one that has left. The first turn reads the board and writes this machine's packet into the place of
+  its name. Another machine that reads the board after that knows the name, and what its daemon is at. `seen` gives this
+  machine's name, when the board was read last, each machine that is known, and of this machine itself a packet as it would
+  be made at this moment. The label counts only when a home gets its name: a home that has one keeps it, whatever label its
+  settings have by now. If its key has become another one, it gets a new name with the label of now, and its numbers begin
+  anew.
+tests: t_node::a_machine_comes_onto_the_board, t_node::a_label_that_changes
+[REQ_NODE_MINUTE]
+title: It looks once a minute, and writes when there is news or its packet is five minutes old
+text: A turn reads the board if 60 seconds or more have gone by since the last look, and else it leaves the board alone. After
+  a look it writes into its place if the board doesn't have what this machine's daemons are at now, or if the packet there
+  was made 300 seconds ago or more. Otherwise it writes nothing. So what is new is on the board at the next look, and
+  `seen` has it at once. The number and the time of a packet are the second in which it was made.
+tests: t_node::news_is_told_at_the_next_look, t_node::without_news_it_is_quiet
+[REQ_NODE_KNOWS]
+title: What was known stays until something newer can be read
+text: A start knows what its home has: the packets of the last look, and what its own daemons were at. As long as no look has
+  gone through since then, 0 is given as the time of the last one. A place with something in it that can't be read is
+  named, and what was known of the machine of this name stays, until a packet that can be read is there. A machine whose
+  place is gone isn't known any more. One that finds nonsense in its own place, or nothing, writes its packet there again.
+tests: t_node::a_start_knows_what_was_known, t_node::nonsense_at_a_place
+[REQ_NODE_CLOCK]
+title: All times are by the clock of the board
+text: Until a board has told the time, the clock of a machine is its own one. Once an answer of the board tells the time, the
+  machine's clock shows that time, and goes on from there as many seconds as its own one does. The time of the last look
+  and the times in its packets are by this clock. A board that everybody can read is told as trouble.
+tests: t_node::the_clock_of_the_board
+[REQ_NODE_COPY]
+title: A copied home becomes a machine of its own
+text: If the own place has a packet with a greater number than this home remembers, the home writes nothing, and its trouble
+  says so. If a look then finds yet another packet there that is newer than it remembers, somebody else works with the same
+  key. So this home makes a new key and goes on under a new name, which begins with `copy-` and its label, and its packet
+  there says what its own daemons are at. The home that it was copied from keeps the old name, and nothing of its own is
+  changed. If the disk doesn't take the new key, the trouble says that, the name stays, and it is tried again when a look
+  finds the next packet there. After a new start it still has the new name.
+tests: t_node::a_copied_home_is_another_machine
+[REQ_NODE_BACK]
+title: A home that forgot goes on from its packet on the board
+text: If the packet with a greater number in the own place stays the same for more than 480 seconds, this home has written it
+  itself and forgotten it, as after it was brought back from a backup. Until then it writes nothing, and its trouble says
+  so. Then it goes on under its own name, with a greater number than the one there, and with what the packet says as what
+  was told last, so its log has only what is new since then. If this program can't read what the packet says of the
+  daemons, since that is of a newer form, the home's own log goes on.
+tests: t_node::a_home_that_was_put_back, t_node::a_newer_form_in_the_own_place
+[REQ_NODE_WRONG]
+title: It says what is wrong, and tries again a minute later
+text: If the board can't be read, or doesn't take a packet, the trouble has what git said of that, and it is tried again once
+  60 seconds have gone by. The time of the last look that went through stays as it is, and what this machine's daemons are
+  at is taken in all the same. A packet goes to the board only once its number is kept in own.json and its text in the
+  file `packet`. So if one of these two can't be replaced, or if git can't put the packet into the copy of the board, what is
+  in the own place stays, and the trouble says why: with the path and what Linux said, or with what git said. Once the
+  cause is gone, the next look writes the packet, and there is no trouble any more.
+tests: t_node::a_board_that_doesnt_answer, t_node::a_board_that_takes_nothing, t_node::a_disk_that_takes_nothing
+[REQ_NODE_HOME]
+title: A home is open for one process at a time
+text: While a home is open, nobody else can open it, and the error says that another process works with it. If the home has a
+  key or an own.json that can't be read, it isn't opened, and the error has the path of the file and what Linux said.
+tests: t_node::a_home_that_cant_be_opened
+[REQ_NODE_LEAVES]
+title: A machine says goodbye for good
+text: `leave` reads the board and writes a packet that says that this machine has left, with a greater number than the one
+  before, also in the same second. Whoever reads it knows this machine as one that has left. When the home is opened again
+  and has its turn, the machine is there again with what its daemons are at. If the number can't be kept, or the board can't
+  be read, `leave` gives the reason.
+tests: t_node::a_machine_leaves

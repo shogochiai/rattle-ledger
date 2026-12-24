@@ -1,0 +1,476 @@
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+use answer::Seen;
+use machine::Doing;
+use mldsa::Private;
+use node::Node;
+use process::{End, Limits, Program};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::os::unix::fs::symlink;
+use texts::Settings;
+
+fn main() {
+    a_machine_comes_onto_the_board();
+    news_is_told_at_the_next_look();
+    without_news_it_is_quiet();
+    a_start_knows_what_was_known();
+    a_copied_home_is_another_machine();
+    a_home_that_was_put_back();
+    a_newer_form_in_the_own_place();
+    a_label_that_changes();
+    a_board_that_doesnt_answer();
+    a_board_that_takes_nothing();
+    a_disk_that_takes_nothing();
+    a_machine_leaves();
+    nonsense_at_a_place();
+    a_home_that_cant_be_opened();
+    the_clock_of_the_board();
+}
+
+/// Runs a command of git in this folder and gives the first line of what it says.
+fn run(folder: &str, words: &[&str]) -> String {
+    let mut all = vec!["git".to_string()];
+    all.extend(words.iter().map(|it| it.to_string()));
+    let mut names = process::own_names();
+    names.extend(["AUTHOR_NAME", "AUTHOR_EMAIL", "COMMITTER_NAME", "COMMITTER_EMAIL"].iter().map(|it| format!("GIT_{it}=test")));
+    let it = Program { words: all, folder: folder.to_string(), names, fence: None };
+    let ended = process::run(&it, &Limits { millis: 60_000, bytes: 100_000 }, || true).unwrap();
+    assert!(ended.end == End::Exited(0));
+    String::from_utf8_lossy(&ended.output).trim().to_string()
+}
+
+/// A folder for one test, with a board and two homes.
+fn made(test: &str) -> String {
+    let folder = format!("/tmp/t_node-{test}");
+    for name in ["board.git", "one", "two"] {
+        fs::create_dir_all(format!("{folder}/{name}")).unwrap();
+    }
+    run(&format!("{folder}/board.git"), &["init", "--quiet", "--bare", "."]);
+    folder
+}
+
+fn settings(folder: &str, label: &str) -> Settings {
+    Settings { board: format!("{folder}/board.git"), label: label.to_string(), port: 1 }
+}
+
+fn open(folder: &str, name: &str) -> Node {
+    Node::open(&format!("{folder}/{name}"), &settings(folder, name)).unwrap()
+}
+
+/// The program of the daemons says that its one daemon is at this work.
+fn say(folder: &str, name: &str, work: &str) {
+    fs::write(format!("{folder}/{name}/now"), format!(r#"{{"form":1,"program":"builder","daemons":[{{"work":"{work}"}}]}}"#)).unwrap();
+}
+
+/// What is known of the machine with this name: the work of its first daemon, `no daemon`, or `left`. If it isn't known at all it is `nobody`.
+fn work_of(seen: &Seen, name: &str) -> String {
+    let Some(it) = seen.known.get(name) else {
+        return "nobody".to_string();
+    };
+    let state = texts::read_state(&it.line).unwrap();
+    if state.left {
+        return "left".to_string();
+    }
+    match state.daemons.first().map(|it| &it.doing) {
+        Some(Doing::At { work, .. }) => work.clone(),
+        _ => "no daemon".to_string(),
+    }
+}
+
+/// The number and the time of the packet that is known of this name.
+fn times_of(seen: &Seen, name: &str) -> (u64, u64) {
+    seen.known.get(name).map(|it| (it.number, it.at)).unwrap()
+}
+
+/// What git calls the thing at this place of the board, or an empty text.
+fn place(folder: &str, name: &str) -> String {
+    run(&format!("{folder}/board.git"), &["for-each-ref", "--format=%(objectname)", &format!("refs/luci/nodes/{name}")])
+}
+
+/// Puts a commit with this message into a place of the board.
+fn write(folder: &str, name: &str, message: &str) {
+    let board = format!("{folder}/board.git");
+    let tree = run(&board, &["mktree"]);
+    let commit = run(&board, &["commit-tree", &tree, "-m", message]);
+    run(&board, &["update-ref", &format!("refs/luci/nodes/{name}"), &commit]);
+}
+
+fn is_well(node: &Node) -> bool {
+    node.trouble().is_empty()
+}
+
+fn unclear() -> [&'static str; 1] {
+    ["The board has a newer packet of this machine than it remembers. It writes nothing for eight minutes, to see whether a copy of it is at work."]
+}
+
+/// Nothing can be put into this file of a home while this is true.
+fn block(path: &str, is_blocked: bool) {
+    let path = format!("{path}.new");
+    if is_blocked { fs::create_dir(&path).unwrap() } else { fs::remove_dir(&path).unwrap() }
+}
+
+fn a_machine_comes_onto_the_board() {
+    let folder = made("comes");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    assert!(name.starts_with("one-") && name.len() == 20);
+    assert!(work_of(&one.seen(1000), &name) == "left");
+    say(&folder, "one", "shop 1");
+    one.turn(|| 1000);
+    assert!(is_well(&one) && place(&folder, &name).len() == 40);
+    let seen = one.seen(1005);
+    assert!(seen.me == name && seen.read == 1000 && seen.unread.is_empty() && seen.trouble.is_empty() && seen.known.len() == 1);
+    assert!(work_of(&seen, &name) == "shop 1" && times_of(&seen, &name) == (1005, 1005));
+    let mut two = open(&folder, "two");
+    two.turn(|| 1002);
+    let seen = two.seen(1002);
+    assert!(seen.me == two.name() && seen.known.len() == 2 && work_of(&seen, two.name()) == "no daemon");
+    assert!(work_of(&seen, &name) == "shop 1" && times_of(&seen, &name) == (1000, 1000));
+    assert!(two.clock().at(1002) == 1002);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn news_is_told_at_the_next_look() {
+    let folder = made("news");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let first = place(&folder, &name);
+    say(&folder, "one", "shop 2");
+    for second in [1001, 1059] {
+        one.turn(|| second);
+        assert!(place(&folder, &name) == first && work_of(&one.seen(second), &name) == "shop 2");
+    }
+    one.turn(|| 1060);
+    assert!(is_well(&one) && place(&folder, &name) != first);
+    let mut two = open(&folder, "two");
+    two.turn(|| 1061);
+    assert!(work_of(&two.seen(1061), &name) == "shop 2" && times_of(&two.seen(1061), &name) == (1060, 1060));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn without_news_it_is_quiet() {
+    let folder = made("quiet");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    let mut last = String::new();
+    for (second, writes) in [(1000, true), (1059, false), (1060, false), (1299, false), (1358, false), (1359, true), (1419, false), (1659, true)] {
+        one.turn(|| second);
+        let now = place(&folder, &name);
+        assert!((now != last) == writes);
+        last = now;
+    }
+    for (second, read) in [(1718, 1659), (1719, 1719)] {
+        one.turn(|| second);
+        assert!(one.seen(second).read == read);
+    }
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_start_knows_what_was_known() {
+    let folder = made("start");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let mut two = open(&folder, "two");
+    say(&folder, "two", "shop 2");
+    let other = two.name().to_string();
+    two.turn(|| 1001);
+    drop(two);
+    fs::rename(format!("{folder}/board.git"), format!("{folder}/away")).unwrap();
+    let mut two = open(&folder, "two");
+    assert!(two.name() == other && is_well(&two));
+    let seen = two.seen(1200);
+    assert!(work_of(&seen, &name) == "shop 1" && work_of(&seen, &other) == "shop 2" && seen.known.len() == 2 && seen.read == 0);
+    two.turn(|| 1200);
+    assert!(two.trouble().len() == 1 && two.trouble()[0].starts_with("git: fatal: ") && two.seen(1200).read == 0);
+    fs::rename(format!("{folder}/away"), format!("{folder}/board.git")).unwrap();
+    two.turn(|| 1259);
+    assert!(two.trouble().len() == 1 && two.seen(1259).read == 0);
+    two.turn(|| 1260);
+    assert!(is_well(&two) && two.seen(1260).read == 1260);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Copies a home as a person would, who moves it to another machine.
+fn copy(folder: &str, from: &str, to: &str) {
+    for name in ["key", "own.json"] {
+        fs::copy(format!("{folder}/{from}/{name}"), format!("{folder}/{to}/{name}")).unwrap();
+    }
+}
+
+fn a_copied_home_is_another_machine() {
+    let folder = made("copied");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    copy(&folder, "one", "two");
+    say(&folder, "two", "shop 2");
+    one.turn(|| 1300);
+    let mut two = open(&folder, "two");
+    two.turn(|| 1301);
+    assert!(two.trouble() == unclear() && two.name() == name);
+    let first = place(&folder, &name);
+    two.turn(|| 1361);
+    assert!(two.trouble() == unclear() && place(&folder, &name) == first);
+    one.turn(|| 1600);
+    let key = format!("{folder}/two/key");
+    block(&key, true);
+    two.turn(|| 1601);
+    assert!(two.trouble() == [format!("{key}: Is a directory (os error 21)")] && two.name() == name);
+    block(&key, false);
+    one.turn(|| 1900);
+    two.turn(|| 1901);
+    let other = two.name().to_string();
+    assert!(is_well(&two) && other.starts_with("copy-two-") && other.len() == 25 && other[9..] != name[4..]);
+    let seen = two.seen(1901);
+    assert!(work_of(&seen, &name) == "shop 1" && work_of(&seen, &other) == "shop 2" && seen.known.len() == 2);
+    assert!(place(&folder, &other).len() == 40);
+    drop(two);
+    assert!(open(&folder, "two").name() == other);
+    one.turn(|| 2200);
+    assert!(is_well(&one) && one.name() == name && work_of(&one.seen(2200), &other) == "shop 2");
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// The transactions in the packet that is known of this name.
+fn log_of(seen: &Seen, name: &str) -> String {
+    seen.known.get(name).and_then(|it| it.line.split_once("\"log\":")).map(|(_, log)| log.to_string()).unwrap()
+}
+
+fn a_home_that_was_put_back() {
+    let folder = made("back");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    copy(&folder, "one", "two");
+    say(&folder, "one", "shop 3");
+    one.turn(|| 1600);
+    drop(one);
+    copy(&folder, "two", "one");
+    let last = place(&folder, &name);
+    let mut one = open(&folder, "one");
+    for second in [1700, 1760, 2180] {
+        one.turn(|| second);
+        assert!(one.trouble() == unclear() && place(&folder, &name) == last);
+    }
+    say(&folder, "one", "shop 4");
+    one.turn(|| 2240);
+    assert!(is_well(&one) && one.name() == name && place(&folder, &name) != last);
+    let mut two = Node::open(&format!("{folder}/other"), &settings(&folder, "two"));
+    assert!(two.is_err());
+    fs::create_dir(format!("{folder}/other")).unwrap();
+    two = Node::open(&format!("{folder}/other"), &settings(&folder, "two"));
+    let mut two = two.unwrap();
+    two.turn(|| 2241);
+    let seen = two.seen(2241);
+    assert!(times_of(&seen, &name) == (2240, 2240));
+    assert!(log_of(&seen, &name) == r#"[{"time":2240,"is":{"daemon":1,"work":"shop 4","step":"","title":""}}]}"#);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_newer_form_in_the_own_place() {
+    let folder = made("newer");
+    fs::write(format!("{folder}/one/key"), [7; 32]).unwrap();
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let line = one.seen(5000).known.get(&name).map(|it| it.line.replace("\"daemons\":[", "\"daemons\":8,\"more\":[")).unwrap();
+    write(&folder, &name, &packet::write(&line, &Private::new(&[7; 32]), &[9; 32]));
+    one.turn(|| 1060);
+    assert!(one.trouble() == unclear() && one.seen(1060).unread.is_empty());
+    one.turn(|| 1541);
+    assert!(is_well(&one));
+    let seen = one.seen(1541);
+    assert!(work_of(&seen, &name) == "shop 1" && times_of(&seen, &name) == (5002, 1541));
+    assert!(log_of(&seen, &name) == r#"[{"time":1000,"enter":{"program":"builder","still":"","ended":"","daemons":[{"work":"shop 1","step":"","title":""}]}}]}"#);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_label_that_changes() {
+    let folder = made("label");
+    let home = format!("{folder}/one");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    drop(one);
+    assert!(Node::open(&home, &settings(&folder, "other")).unwrap().name() == name);
+    fs::write(format!("{home}/key"), [7; 32]).unwrap();
+    let one = Node::open(&home, &settings(&folder, "other")).unwrap();
+    assert!(one.name() == "other-7f7bb53ba29f3ca9" && times_of(&one.seen(7), one.name()) == (7, 7));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_board_that_doesnt_answer() {
+    let folder = made("away");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let first = place(&folder, &name);
+    fs::rename(format!("{folder}/board.git"), format!("{folder}/away")).unwrap();
+    say(&folder, "one", "shop 1");
+    for second in [1060, 1119] {
+        one.turn(|| second);
+        assert!(one.trouble().len() == 1 && one.trouble()[0].starts_with("git: fatal: "));
+        assert!(one.seen(second).read == 1000 && work_of(&one.seen(second), &name) == "shop 1");
+    }
+    fs::rename(format!("{folder}/away"), format!("{folder}/board.git")).unwrap();
+    one.turn(|| 1120);
+    assert!(is_well(&one) && one.seen(1120).read == 1120 && place(&folder, &name) != first);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_board_that_takes_nothing() {
+    let folder = made("full");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let first = place(&folder, &name);
+    let lock = format!("{folder}/board.git/refs/luci/nodes/{name}.lock");
+    fs::write(&lock, "").unwrap();
+    one.turn(|| 1300);
+    assert!(one.trouble().len() == 1 && one.trouble()[0].starts_with("git: "));
+    assert!(place(&folder, &name) == first && one.seen(1300).read == 1300);
+    fs::remove_file(&lock).unwrap();
+    one.turn(|| 1359);
+    assert!(one.trouble().len() == 1 && place(&folder, &name) == first);
+    one.turn(|| 1360);
+    assert!(is_well(&one) && place(&folder, &name) != first);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_disk_that_takes_nothing() {
+    let folder = made("disk");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let first = place(&folder, &name);
+    let (own, packet, copy, away) = (format!("{folder}/one/own.json"), format!("{folder}/one/packet"), format!("{folder}/one/board"), format!("{folder}/away"));
+    let sentence = |path: &str| [format!("{path}: Is a directory (os error 21)")];
+    block(&own, true);
+    one.turn(|| 1300);
+    assert!(one.trouble() == sentence(&own) && place(&folder, &name) == first);
+    say(&folder, "one", "shop 1");
+    one.turn(|| 1301);
+    assert!(one.trouble() == sentence(&own) && work_of(&one.seen(1301), &name) == "shop 1");
+    one.turn(|| 1360);
+    assert!(one.trouble() == sentence(&own) && place(&folder, &name) == first);
+    block(&own, false);
+    block(&packet, true);
+    one.turn(|| 1420);
+    assert!(one.trouble() == sentence(&packet) && place(&folder, &name) == first);
+    block(&packet, false);
+    // The copy of the board lies elsewhere now, so git doesn't find the packet beside it.
+    fs::rename(&copy, &away).unwrap();
+    symlink(&away, &copy).unwrap();
+    one.turn(|| 1480);
+    assert!(one.trouble().len() == 1 && one.trouble()[0].starts_with("git: fatal: ") && one.trouble()[0].contains("packet"));
+    assert!(one.seen(1480).read == 1480 && place(&folder, &name) == first);
+    fs::remove_file(&copy).unwrap();
+    fs::rename(&away, &copy).unwrap();
+    one.turn(|| 1540);
+    assert!(is_well(&one) && place(&folder, &name) != first);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_machine_leaves() {
+    let folder = made("leaves");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    assert!(one.leave(|| 1000) == Ok(()));
+    let mut two = open(&folder, "two");
+    two.turn(|| 1011);
+    let seen = two.seen(1011);
+    assert!(work_of(&seen, &name) == "left" && times_of(&seen, &name) == (1001, 1000) && seen.known.get(&name).unwrap().left);
+    drop(one);
+    let mut one = open(&folder, "one");
+    one.turn(|| 1100);
+    two.turn(|| 1101);
+    assert!(work_of(&two.seen(1101), &name) == "shop 1");
+    let own = format!("{folder}/one/own.json");
+    block(&own, true);
+    assert!(one.leave(|| 1190) == Err(format!("{own}: Is a directory (os error 21)")));
+    fs::rename(format!("{folder}/board.git"), format!("{folder}/away")).unwrap();
+    assert!(one.leave(|| 1200).err().unwrap().starts_with("git: fatal: "));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn nonsense_at_a_place() {
+    let folder = made("nonsense");
+    say(&folder, "one", "shop 1");
+    let mut one = open(&folder, "one");
+    let name = one.name().to_string();
+    one.turn(|| 1000);
+    let mut two = open(&folder, "two");
+    two.turn(|| 1001);
+    write(&folder, &name, "nonsense");
+    write(&folder, "other", "more of it");
+    two.turn(|| 1061);
+    let seen = two.seen(1061);
+    assert!(seen.unread == [name.clone(), "other".to_string()] && seen.known.len() == 2);
+    assert!(work_of(&seen, &name) == "shop 1" && times_of(&seen, &name) == (1000, 1000));
+    one.turn(|| 1062);
+    assert!(is_well(&one));
+    two.turn(|| 1121);
+    assert!(two.seen(1121).unread == ["other"] && times_of(&two.seen(1121), &name) == (1062, 1062));
+    run(&format!("{folder}/board.git"), &["update-ref", "-d", &format!("refs/luci/nodes/{name}")]);
+    two.turn(|| 1181);
+    assert!(two.seen(1181).unread == ["other"] && two.seen(1181).known.len() == 1);
+    one.turn(|| 1182);
+    assert!(is_well(&one) && place(&folder, &name).len() == 40);
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+fn a_home_that_cant_be_opened() {
+    let folder = made("closed");
+    let home = format!("{folder}/one");
+    let why = || Node::open(&home, &settings(&folder, "one")).err().unwrap_or_default();
+    let one = open(&folder, "one");
+    assert!(why() == format!("another process works with {home}"));
+    drop(one);
+    fs::create_dir(format!("{home}/own.json")).unwrap();
+    assert!(why() == format!("{home}/own.json: Is a directory (os error 21)"));
+    fs::remove_file(format!("{home}/key")).unwrap();
+    fs::create_dir(format!("{home}/key")).unwrap();
+    assert!(why() == format!("{home}/key: Is a directory (os error 21)"));
+    fs::remove_dir_all(&folder).unwrap();
+}
+
+/// A server that is an empty board for everybody, and tells this time.
+fn server() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = format!("http://127.0.0.1:{}/x.git", listener.local_addr().unwrap().port());
+    std::thread::spawn_detached(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let (mut head, mut byte) = (Vec::new(), [0u8; 1]);
+            while !head.ends_with(b"\r\n\r\n") && stream.read(&mut byte).unwrap() == 1 {
+                head.push(byte[0]);
+            }
+            let text = "HTTP/1.1 200 OK\r\nDate: Wed, 23 Dec 2026 11:36:01 GMT\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+            stream.write_all(text.as_bytes()).unwrap();
+        }
+    });
+    address
+}
+
+fn the_clock_of_the_board() {
+    let folder = made("clock");
+    let public = Settings { board: server(), label: "one".to_string(), port: 1 };
+    let mut one = Node::open(&format!("{folder}/one"), &public).unwrap();
+    assert!(one.clock().at(7) == 7);
+    one.turn(|| 1000);
+    assert!(one.clock().at(1000) == 1798025761 && one.clock().at(1003) == 1798025764 && one.clock().at(990) == 1798025751);
+    assert!(one.trouble() == ["Everybody can read this board, so this machine writes nothing there. Make its repository private."]);
+    assert!(one.seen(1005).read == 1798025761 && times_of(&one.seen(1005), one.name()) == (1798025766, 1798025766));
+    fs::remove_dir_all(&folder).unwrap();
+}
