@@ -5,7 +5,7 @@ One program, `ledger`, on each machine. It needs Linux on x86-64, git 2.32 or ne
 ## The first machine
 
 1. Make an empty private repository for the ledger alone. It is the board on which the machines meet.
-2. Let git log in there by itself, as the user who will run the program. On GitHub that is `gh auth login`, and then once `gh auth setup-git`. The program never sees a login and asks nobody for one. The login has to come from such a helper of git (`credential.helper`). With one in `~/.netrc`, or with an address for ssh, the program can't tell the board from a public one, and writes nothing.
+2. Let git log in there by itself, as the user who will run the program. On GitHub that is `gh auth login`, and then once `gh auth setup-git`. The program never sees a login and asks nobody for one. The login has to come from such a helper of git (`credential.helper`) or from `~/.netrc`. With an address for ssh the program can't tell the board from a public one, and writes nothing.
 3. Make a folder for its home, for this user alone, and in it `settings.json`:
 
        {"board":"https://github.com/YOU/YOUR-BOARD.git"}
@@ -33,7 +33,7 @@ One program, `ledger`, on each machine. It needs Linux on x86-64, git 2.32 or ne
 
 ## Another machine
 
-The same steps with the same address. It asks nobody, and the others know it after their next look. Never copy a home. If it was copied, both notice it within some minutes, and one of the two takes a new key and goes on as a machine of its own, with a name that begins with `copy-`. A home that was brought back from a backup goes on under its own name after eight minutes.
+The same steps with the same address. It asks nobody, and the others know it after their next look. Never copy a home. If it was copied, the one that writes first keeps the name, be it the old home or the copy. The other one notices that within some minutes, takes a new key and goes on as a machine of its own, with a name that begins with `copy-`. A home that was brought back from a backup goes on under its own name after eight minutes.
 
 ## The program with the daemons
 
@@ -51,14 +51,14 @@ It answers one question after the other, and nobody holds it for longer than fiv
 
 ## When something is missing
 
-The program goes on in all of these cases, and by itself once the cause is gone. The page says it first, in lines that begin with `! `, and so does the log of the service, once.
+The program goes on in all of these cases, and by itself once the cause is gone. The page says it first, in lines that begin with `! `. The log of the service has the same sentences, once each time, but for two: that the board can't be reached, and that no machine has a program that works. Once none of them is left, it says `all goes well again`.
 
 | what is wrong | what the page says | what goes on |
 | --- | --- | --- |
 | the board wasn't read since the start | `NAME can't reach the board: it hasn't been read since this program began. What is said of the others is what was known then.` | the page tells what was known at the end of the last run, and when each machine was heard last |
 | the board wasn't read for 5 minutes | `NAME can't reach the board: it was read last at 2026-12-23T12:16:15Z, 3 h 4 min ago. What is said of the others is what was known then.` | the same. Once the board is back, the others can be called silent for a minute or two, until each has written again |
-| the network, or the server | what git says, such as `git: fatal: unable to access 'ADDRESS': Could not resolve host: github.com` or `git: no answer within a minute` | a try each minute |
-| the login has ended, or may only read | `git: fatal: Authentication failed for 'ADDRESS'. Its login isn't taken there`. Then log git in again, as at the beginning | a try each minute, and no new start is needed |
+| the network, or the server | what git says, such as `git: fatal: unable to access 'ADDRESS': Could not resolve host: github.com` or `git: no answer within a minute` | a try each minute, or each three minutes if the server takes the question and never answers |
+| the login has ended, or may only read | a sentence of git that ends with `. Its login isn't taken there`, such as `git: fatal: Authentication failed for 'ADDRESS'. Its login isn't taken there`. Then log git in again, as at the beginning | a try each minute, and no new start is needed |
 | no such repository, or one that this login can't see | `git: fatal: repository 'ADDRESS' not found` | a try each minute |
 | the repository is public | `Everybody can read this board, so this machine writes nothing there. Make its repository private.` | it reads, and writes nothing |
 | the own place has a newer packet than this home remembers | `The board has a newer packet of this machine than it remembers. It writes nothing for eight minutes, to see whether a copy of it is at work.` | the page. Then it goes on by itself, see above |
@@ -67,7 +67,9 @@ The program goes on in all of these cases, and by itself once the cause is gone.
 | no file `now` | nothing in these lines. The machine `stands by without a program` | everything |
 | `now` isn't written any more | nothing in these lines. After 3 minutes the machine `stands still: its program gives no answer` | everything |
 | `now` can't be read | nothing in these lines. The machine `stands still: the file of its program can't be read: ` and why | what was said before stays |
-| nonsense at a place of the board | `These places of the board can't be read: ` and their names, below the machines | what was known of that machine stays |
+| nonsense at a place of the board | `These places of the board can't be read: ` and their names, below the machines | what was known of that machine stays as long as this program runs. After a new start nothing is known of it until its place can be read again |
+
+An old token, a logout and a login that may only read give three different sentences of git.
 
 These end the start, with one line on standard error and the code 1:
 

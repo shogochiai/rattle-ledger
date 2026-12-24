@@ -1,5 +1,7 @@
 # rattle-ledger
 
+**This repository is at rest since 24 December 2026.** What is here was tried and works, and it stays, but nothing is added to it. The work goes on once several machines compete for the requests of one queue.
+
 For whoever has a few machines at home or in the cloud, with programs on them that work by themselves: **ask any one of the machines, and it says what all of them are at.**
 
     1 of 2 machines are here, 1 of their 2 daemons are at work. Board read: 5 s ago.
@@ -39,6 +41,6 @@ The program is one file for Linux on x86-64, and needs git. It is written in [Ra
 
 ## Why to believe it
 
-`docs/model.md` (in Japanese) says what each part is, what changes it, what never happens and what always happens at last, with short proofs. The units `machine`, `board` and `claim` are that model in Rattle, with the same theorems, checked by the compiler. They read no file, no clock and no board, so other programs can use them. All other units touch files, git and the network, and have tests for every path. `docs/reference.md` lists what is required of each.
+`docs/model.md` (in Japanese) says what each part is, what changes it, what never happens and what always happens at last, with short proofs. The units `machine`, `board` and `claim` are that model in Rattle, with the same theorems, checked by the compiler. They read no file, no clock and no board, so other programs can use them. The other units read files, git or the network, or put texts together. They have a test for every path but those that `spec/exclusions.txt` names, each with its reason. `docs/reference.md` lists what is required of each.
 
 The repository is written and measured by luci.rt, a program that isn't public. Nothing here needs it.

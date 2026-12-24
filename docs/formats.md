@@ -1,6 +1,6 @@
 # Formats
 
-What the program reads and writes. All of it is JSON in UTF-8, but for the answer, which is plain text. A time is a whole number of seconds since 1970 by the board's clock.
+What the program reads and writes. The texts are JSON in UTF-8. The answer, the file `page-key` and the second line of a packet are no JSON, and the file `key` is no text: what they are stands below. A time is a whole number of seconds since 1970 by the board's clock.
 
 These rules hold for every text that is read:
 
@@ -30,7 +30,7 @@ The file is replaced as a whole: written beside, then renamed. It is written at 
 | the file | what is told of the machine |
 | --- | --- |
 | is there and new | what it says |
-| is there, but its time hasn't changed for more than 180 seconds | the same, and that it stands still: `its program gives no answer`. Seconds in which the whole machine slept don't count |
+| is there, but its time hasn't changed for more than 180 seconds | the same, and that it stands still: `its program gives no answer`. Of a time in which the whole machine slept at most 60 seconds count |
 | can't be read, has another form, has more than 1,000,000 bytes, or is no plain file | what was said before, and that it stands still: `the file of its program can't be read: ` and why |
 | isn't there | that it stands by without a program, with no daemons |
 
@@ -38,7 +38,7 @@ The file is replaced as a whole: written beside, then renamed. It is written at 
 
 Nobody writes down what a machine is at. It is what its transactions come to, one after the other, and those are the differences between what was told last and what is to be told now. There are four, here with two of the second one:
 
-    {"time":1798027200,"enter":{"program":"builder 12","still":"","ended":"2026-12-23T09:30:00Z shop 83, Sort the shelves by size: merged as version 83","daemons":[{"work":"shop 84","step":"planning","title":"Let the cart keep its items for a week"},{}]}}
+    {"time":1798027200,"enter":{"program":"builder 12","still":"","ended":"2026-12-23T09:30:00Z shop 83, Sort the shelves by size: merged as version 83","daemons":[{"work":"shop 84","step":"planning","title":"Let the cart keep its items for a week"},{"work":"shop 85","step":"judging","title":"Show the price with tax"}]}}
     {"time":1798028160,"is":{"daemon":1,"work":"shop 84","step":"measuring","title":"Let the cart keep its items for a week"}}
     {"time":1798028160,"is":{"daemon":2}}
     {"time":1798028160,"note":{"still":"","ended":"2026-12-23T12:16:00Z shop 85, Show the price with tax: waits for your vote\n2026-12-23T09:30:00Z shop 83, Sort the shelves by size: merged as version 83"}}
@@ -67,11 +67,11 @@ Two lines, each with its newline. The first is an object, the second the signatu
 - `key` is the public key in base64 (2,592 bytes). The signature has 4,627 bytes.
 - `state` is what the machine is at, all of it, and `log` has its last 20 transactions since the program began.
 
-A packet counts at the place `NAME` if and only if it is two lines, its `name` is `NAME`, `key` gives this name, and the signature holds. Of two packets of one name the one with the greater `number` counts. Whatever else lies at a place changes nothing: what was known of the machine before stays, and the answer lists the place as one that can't be read.
+A packet counts at the place `NAME` if and only if it is two lines, its `name` is `NAME`, `key` gives this name, and the signature holds. Of two packets of one name the one with the greater `number` counts. Whatever else lies at a place changes nothing: what was known of the machine before stays as long as the program runs, and the answer lists the place as one that can't be read.
 
 `name`, `number`, `at`, `left` and `key` mean the same in every form. So a machine that speaks a newer form is still known to be there, and the answer says that what it is at can't be read here.
 
-This packet has 11,001 bytes, of which 9.6 KB are key and signature.
+This packet has 10,818 bytes, of which 9.6 KB are key and signature.
 
 ## The board
 
